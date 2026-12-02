@@ -1,0 +1,736 @@
+#!/usr/bin/env python3
+"""llama-monitor: a local page to watch my llama.cpp models, servers and VRAM.
+
+Run:  python3 server.py [--port 8480] [--models ~/dev/ai ...]
+Then open http://localhost:8480
+
+What it reads (nothing is written, except the router's load / unload buttons):
+  - every .gguf under the model folders, with its metadata (parsed from the GGUF header)
+  - every llama-server process (/proc), its arguments, its listening port and its API
+    (/props, /slots, the router's /v1/models)
+  - the llama-server units (user units, transient ones included), running or not
+  - the GPU (amdgpu sysfs) and the VRAM of each process (DRM fdinfo)
+
+Only listens on 127.0.0.1 and checks the Host header. Standard library only.
+"""
+
+import argparse
+import configparser
+import json
+import os
+import re
+import shlex
+import struct
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+HERE = Path(__file__).resolve().parent
+HOME = Path.home()
+UID = os.getuid()
+PAGE = os.sysconf("SC_PAGE_SIZE")
+TICKS = os.sysconf("SC_CLK_TCK")
+
+# Folders never walked into while looking for .gguf files.
+SKIP_NAMES = {"node_modules", "__pycache__", ".venv", "venv", "site-packages", ".git", "target"}
+
+# Where the llama-server units can be (the nix ones, mine, and the transient ones Fireside / Nova write).
+UNIT_DIRS = [
+    HOME / ".config/systemd/user",
+    Path(f"/run/user/{UID}/systemd/user"),
+    Path(f"/run/user/{UID}/systemd/transient"),
+    Path("/etc/systemd/user"),
+]
+
+
+# ---------------------------------------------------------------------------
+# GGUF header
+# ---------------------------------------------------------------------------
+
+# llama_ftype (general.file_type)
+FILE_TYPES = {
+    0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9: "Q5_1",
+    10: "Q2_K", 11: "Q3_K_S", 12: "Q3_K_M", 13: "Q3_K_L", 14: "Q4_K_S", 15: "Q4_K_M",
+    16: "Q5_K_S", 17: "Q5_K_M", 18: "Q6_K", 19: "IQ2_XXS", 20: "IQ2_XS", 21: "Q2_K_S",
+    22: "IQ3_XS", 23: "IQ3_XXS", 24: "IQ1_S", 25: "IQ4_NL", 26: "IQ3_S", 27: "IQ3_M",
+    28: "IQ2_S", 29: "IQ2_M", 30: "IQ4_XS", 31: "IQ1_M", 32: "BF16", 36: "TQ1_0",
+    37: "TQ2_0", 38: "MXFP4_MOE",
+}
+# ggml_type (tensor types)
+TENSOR_TYPES = {
+    0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 9: "Q8_1",
+    10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K", 16: "IQ2_XXS",
+    17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S",
+    23: "IQ4_XS", 24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64", 29: "IQ1_M",
+    30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4",
+}
+SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+
+
+class Reader:
+    def __init__(self, f):
+        self.f = f
+
+    def take(self, fmt):
+        size = struct.calcsize(fmt)
+        data = self.f.read(size)
+        if len(data) < size:
+            raise ValueError("truncated header")
+        return struct.unpack(fmt, data)[0]
+
+    def string(self, keep=True):
+        n = self.take("<Q")
+        if n > 1 << 24:
+            raise ValueError("bad string length")
+        if not keep:
+            self.f.seek(n, 1)
+            return None
+        return self.f.read(n).decode("utf-8", "replace")
+
+    def value(self, vtype, key):
+        if vtype in SCALAR:
+            return self.take(SCALAR[vtype])
+        if vtype == 8:
+            # Chat templates are long but useful: keep them. Other huge strings are cut.
+            s = self.string()
+            return s if key.endswith("chat_template") or len(s) < 4096 else s[:4096] + "…"
+        if vtype == 9:
+            etype, count = self.take("<I"), self.take("<Q")
+            # Arrays (token lists, merges, scores…): only their length matters here,
+            # except small numeric ones (per-layer head counts, sliding window pattern…)
+            if etype in SCALAR:
+                size = struct.calcsize(SCALAR[etype])
+                if count <= 256:
+                    return {"array": [self.take(SCALAR[etype]) for _ in range(count)]}
+                self.f.seek(size * count, 1)
+            elif etype == 8:
+                for _ in range(count):
+                    self.string(keep=False)
+            else:
+                for _ in range(count):
+                    self.value(etype, key)
+            return {"array_len": count}
+        raise ValueError(f"unknown GGUF value type {vtype}")
+
+
+def read_gguf(path):
+    """GGUF metadata + a summary of the tensors (count, parameters, types)."""
+    with open(path, "rb", buffering=1 << 20) as f:
+        r = Reader(f)
+        if f.read(4) != b"GGUF":
+            raise ValueError("not a GGUF file")
+        version = r.take("<I")
+        n_tensors, n_kv = r.take("<Q"), r.take("<Q")
+        meta = {}
+        for _ in range(n_kv):
+            key = r.string()
+            meta[key] = r.value(r.take("<I"), key)
+        params, types = 0, {}
+        for _ in range(n_tensors):
+            r.string(keep=False)
+            dims = [r.take("<Q") for _ in range(r.take("<I"))]
+            ttype = TENSOR_TYPES.get(r.take("<I"), "?")
+            r.take("<Q")
+            n = 1
+            for d in dims:
+                n *= d
+            params += n
+            types[ttype] = types.get(ttype, 0) + n
+    return {"version": version, "tensors": n_tensors, "params": params, "tensor_types": types, "meta": meta}
+
+
+def model_name(name, path):
+    """general.name, unless it has nothing to do with the file (some exports say "Raw_Model")."""
+    words = [w for w in re.split(r"[^a-z0-9.]+", (name or "").lower()) if len(w) >= 3]
+    if not words or not any(w in path.name.lower() for w in words):
+        return path.stem
+    return name
+
+
+def proc_name(pid, argv):
+    """argv[0] without the nix wrapper dressing (.kitty-wrapped -> kitty); comm is cut at 15 chars."""
+    # Some programs (Electron) rewrite their argv into one long string: keep its first word
+    base = os.path.basename(argv[0].split(" ")[0]) if argv else ""
+    base = re.sub(r"^\.|-wrapped$", "", base)
+    return base or read(f"/proc/{pid}/comm") or "?"
+
+
+def summarize(path, info):
+    """The fields the page shows, out of the raw metadata."""
+    m = info["meta"]
+    arch = m.get("general.architecture", "?")
+    a = lambda k: m.get(f"{arch}.{k}")  # noqa: E731
+    ftype = m.get("general.file_type")
+    template = m.get("tokenizer.chat_template") or ""
+    kind = "llm"
+    if arch == "clip" or m.get("general.type") == "mmproj" or "mmproj" in path.name.lower():
+        kind = "mmproj"
+    elif "tokenizer.ggml.model" not in m:
+        kind = "other"  # diffusion models, encoders without a tokenizer…
+    heads = a("attention.head_count")
+    kv_heads = a("attention.head_count_kv")
+    flat = lambda v: v["array"] if isinstance(v, dict) and "array" in v else v  # noqa: E731
+    tokens = m.get("tokenizer.ggml.tokens")
+    return {
+        "kind": kind,
+        "name": model_name(m.get("general.name"), path),
+        "arch": arch,
+        "basename": m.get("general.basename"),
+        "size_label": m.get("general.size_label"),
+        "finetune": m.get("general.finetune"),
+        "quant": FILE_TYPES.get(ftype, f"type {ftype}") if ftype is not None else None,
+        "params": info["params"],
+        "tensors": info["tensors"],
+        "tensor_types": dict(sorted(info["tensor_types"].items(), key=lambda kv: -kv[1])),
+        "gguf_version": info["version"],
+        "context_length": a("context_length"),
+        "layers": a("block_count"),
+        "embedding": a("embedding_length"),
+        "feed_forward": flat(a("feed_forward_length")),
+        "heads": flat(heads),
+        "kv_heads": flat(kv_heads),
+        "key_length": a("attention.key_length"),
+        "sliding_window": a("attention.sliding_window"),
+        "experts": a("expert_count"),
+        "experts_used": a("expert_used_count"),
+        "rope_base": a("rope.freq_base"),
+        "rope_scaling": a("rope.scaling.type"),
+        "vocab": tokens.get("array_len") if isinstance(tokens, dict) else None,
+        "tokenizer": m.get("tokenizer.ggml.model"),
+        "chat_template": template,
+        "tools_in_template": "tool" in template,
+        "thinking_in_template": "think" in template,
+        "license": m.get("general.license"),
+        "author": m.get("general.author") or m.get("general.organization"),
+        "quantized_by": m.get("general.quantized_by"),
+        "base_model": m.get("general.base_model.0.name"),
+        "base_model_repo": m.get("general.base_model.0.repo_url"),
+        "repo": m.get("general.repo_url") or m.get("general.source.url"),
+        "meta": {k: v for k, v in m.items() if k != "tokenizer.chat_template"},
+    }
+
+
+class Models:
+    """The .gguf files under the roots. Parsed once per (size, mtime)."""
+
+    def __init__(self, roots):
+        self.roots = [Path(r).expanduser() for r in roots]
+        self.cache = {}
+        self.lock = threading.Lock()
+        self.result = None
+
+    def scan(self):
+        with self.lock:
+            files = {}  # real path -> every path it's seen at (symlinks)
+            for root in self.roots:
+                for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                    dirnames[:] = [d for d in dirnames if d not in SKIP_NAMES and not d.startswith(".")]
+                    for name in filenames:
+                        if name.lower().endswith(".gguf"):
+                            p = Path(dirpath) / name
+                            try:
+                                real = p.resolve(strict=True)
+                            except OSError:
+                                continue
+                            files.setdefault(real, []).append(str(p))
+            models = []
+            for real, seen in sorted(files.items()):
+                st = real.stat()
+                key = (str(real), st.st_size, st.st_mtime)
+                if key not in self.cache:
+                    try:
+                        self.cache[key] = summarize(real, read_gguf(real))
+                    except Exception as e:  # noqa: BLE001
+                        self.cache[key] = {"kind": "broken", "name": real.stem, "error": str(e)}
+                models.append({
+                    **self.cache[key],
+                    "path": str(real),
+                    "file": real.name,
+                    "links": sorted(p for p in seen if p != str(real)),
+                    "size": st.st_size,
+                    "mtime": st.st_mtime,
+                })
+            self.result = {"models": models, "roots": [str(r) for r in self.roots], "scanned": time.time()}
+            return self.result
+
+
+# ---------------------------------------------------------------------------
+# GPU
+# ---------------------------------------------------------------------------
+
+def read(path, default=None):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return default
+
+
+def num(path):
+    v = read(path)
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def gpus():
+    out = []
+    for card in sorted(Path("/sys/class/drm").glob("card[0-9]*")):
+        dev = card / "device"
+        if "-" in card.name or not (dev / "mem_info_vram_total").exists():
+            continue
+        g = {
+            "card": card.name,
+            "pdev": os.path.basename(os.path.realpath(dev)),
+            "vram_total": num(dev / "mem_info_vram_total"),
+            "vram_used": num(dev / "mem_info_vram_used"),
+            "gtt_total": num(dev / "mem_info_gtt_total"),
+            "gtt_used": num(dev / "mem_info_gtt_used"),
+            "busy": num(dev / "gpu_busy_percent"),
+            "mem_busy": num(dev / "mem_busy_percent"),
+            "name": read(dev / "product_name"),
+        }
+        for hw in (dev / "hwmon").glob("hwmon*"):
+            for t in hw.glob("temp*_input"):
+                label = read(str(t).replace("_input", "_label")) or t.name
+                g.setdefault("temps", {})[label] = num(t) / 1000 if num(t) is not None else None
+            power = num(hw / "power1_average") or num(hw / "power1_input")
+            if power is not None:
+                g["power"] = power / 1e6
+                g["power_cap"] = (num(hw / "power1_cap") or 0) / 1e6 or None
+            if num(hw / "fan1_input") is not None:
+                g["fan_rpm"] = num(hw / "fan1_input")
+            for f in hw.glob("freq*_input"):
+                label = read(str(f).replace("_input", "_label")) or f.name
+                g.setdefault("clocks", {})[label] = num(f) / 1e6 if num(f) is not None else None
+        out.append(g)
+    return out
+
+
+def lspci_names():
+    """pdev -> marketing name (sysfs has none for consumer AMD cards)."""
+    try:
+        res = subprocess.run(["lspci", "-mm"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    names = {}
+    for line in res.stdout.splitlines():
+        parts = shlex.split(line)
+        if len(parts) >= 4 and ("VGA" in parts[1] or "Display" in parts[1]):
+            names["0000:" + parts[0]] = parts[3]
+    return names
+
+
+# ---------------------------------------------------------------------------
+# Processes
+# ---------------------------------------------------------------------------
+
+def proc_stat(pid):
+    raw = read(f"/proc/{pid}/stat")
+    if not raw:
+        return None
+    rest = raw[raw.rfind(")") + 2:].split()
+    return {"ppid": int(rest[1]), "cpu_ticks": int(rest[11]) + int(rest[12]), "start_ticks": int(rest[19]),
+            "rss": int(rest[21]) * PAGE}
+
+
+def cmdline(pid):
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")[:-1]
+    except OSError:
+        return []
+
+
+def unit_of(pid):
+    cg = read(f"/proc/{pid}/cgroup") or ""
+    last = cg.split("/")[-1]
+    return last if last.endswith((".service", ".scope")) else None
+
+
+def gpu_clients():
+    """pid -> {vram, gtt} from the DRM fdinfo of every process I can read. Each DRM client
+    (an open of /dev/dri/*) is counted once, for the first process that holds it."""
+    seen, per_pid = set(), {}
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            fds = os.scandir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        with fds:
+            for fd in fds:
+                try:
+                    if not os.readlink(fd.path).startswith("/dev/dri/"):
+                        continue
+                    info = Path(f"/proc/{pid}/fdinfo/{fd.name}").read_text()
+                except OSError:
+                    continue
+                fields = {}
+                for line in info.splitlines():
+                    k, _, v = line.partition(":")
+                    fields[k.strip()] = v.strip()
+                cid = (fields.get("drm-pdev"), fields.get("drm-client-id"))
+                if not cid[1] or cid in seen:
+                    continue
+                seen.add(cid)
+                kib = lambda k: int(fields.get(k, "0 KiB").split()[0]) * 1024  # noqa: E731
+                d = per_pid.setdefault(pid, {"vram": 0, "gtt": 0, "pdev": cid[0]})
+                d["vram"] += kib("drm-memory-vram")
+                d["gtt"] += kib("drm-memory-gtt")
+    return per_pid
+
+
+def listening_ports(pids):
+    """pid -> [ports it listens on] (TCP), from /proc/net/tcp* and the pids' socket fds."""
+    inodes = {}
+    for f in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for line in (read(f) or "").splitlines()[1:]:
+            cols = line.split()
+            if len(cols) > 9 and cols[3] == "0A":  # LISTEN
+                inodes[cols[9]] = int(cols[1].rsplit(":", 1)[1], 16)
+    out = {}
+    for pid in pids:
+        try:
+            for fd in os.scandir(f"/proc/{pid}/fd"):
+                try:
+                    link = os.readlink(fd.path)
+                except OSError:
+                    continue
+                if link.startswith("socket:[") and link[8:-1] in inodes:
+                    out.setdefault(pid, set()).add(inodes[link[8:-1]])
+        except OSError:
+            pass
+    return {pid: sorted(p) for pid, p in out.items()}
+
+
+def parse_args(argv):
+    """llama-server's argv -> {option: value} (flags get True). Short options are renamed."""
+    short = {"-m": "--model", "-c": "--ctx-size", "-a": "--alias", "-ngl": "--n-gpu-layers",
+             "-fa": "--flash-attn", "-np": "--parallel", "-t": "--threads", "-b": "--batch-size",
+             "-ub": "--ubatch-size", "-ctk": "--cache-type-k", "-ctv": "--cache-type-v",
+             "-ot": "--override-tensor", "-ncmoe": "--n-cpu-moe", "-mm": "--mmproj"}
+    opts, i = {}, 1
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("-"):
+            name = short.get(a, a)
+            if "=" in name:
+                name, val = name.split("=", 1)
+                opts[name.lstrip("-")] = val
+            elif i + 1 < len(argv) and not (argv[i + 1].startswith("-") and not argv[i + 1].lstrip("-").replace(".", "").isdigit()):
+                opts[name.lstrip("-")] = argv[i + 1]
+                i += 1
+            else:
+                opts[name.lstrip("-")] = True
+        i += 1
+    return opts
+
+
+def http_json(port, path, timeout=1.5, body=None):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Content-Type": "application/json"} if body is not None else {})
+    with urllib.request.urlopen(req, timeout=timeout) as res:
+        return json.loads(res.read() or b"null")
+
+
+def ask(port, path):
+    try:
+        return http_json(port, path), None
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read()).get("error", {}).get("message")
+        except Exception:  # noqa: BLE001
+            msg = None
+        return None, msg or f"HTTP {e.code}"
+    except Exception as e:  # noqa: BLE001
+        return None, str(getattr(e, "reason", e))
+
+
+def read_preset(path):
+    """The router's --models-preset INI: {section: {key: value}}."""
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        cp.read_string("[__top__]\n" + Path(path).read_text())
+    except (OSError, configparser.Error):
+        return None
+    return {s: dict(cp[s]) for s in cp.sections() if s != "__top__" or cp[s]}
+
+
+def llama_units():
+    """Every unit file whose ExecStart runs llama-server (running or not)."""
+    found = {}
+    for d in UNIT_DIRS:
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            if not e.name.endswith(".service") or e.name in found:
+                continue
+            text = read(e.path) or ""
+            for line in text.splitlines():
+                if line.startswith("ExecStart=") and "llama-server" in line:
+                    argv = shlex.split(line.split("=", 1)[1].lstrip("@-:+!"))
+                    desc = next((l.split("=", 1)[1] for l in text.splitlines() if l.startswith("Description=")), "")
+                    found[e.name] = {"unit": e.name, "description": desc, "argv": argv, "file": e.path}
+                    break
+    if found:
+        try:
+            res = subprocess.run(["systemctl", "--user", "show", "-p", "Id,ActiveState,SubState,MainPID",
+                                  *found], capture_output=True, text=True, timeout=5)
+            for block in res.stdout.strip().split("\n\n"):
+                props = dict(l.split("=", 1) for l in block.splitlines() if "=" in l)
+                if props.get("Id") in found:
+                    found[props["Id"]].update(state=props.get("ActiveState"), sub=props.get("SubState"))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return found
+
+
+class Live:
+    """Processes, servers and GPU, sampled on each request (CPU % from the previous sample)."""
+
+    def __init__(self):
+        self.prev = {}  # pid -> (cpu_ticks, time)
+        self.lock = threading.Lock()
+        self.names = lspci_names()
+        self.boot = time.time() - float(read("/proc/uptime", "0").split()[0])
+        self.pool = ThreadPoolExecutor(8)
+
+    def cpu_percent(self, pid, ticks):
+        now = time.monotonic()
+        prev = self.prev.get(pid)
+        self.prev[pid] = (ticks, now)
+        if not prev or now - prev[1] < 0.2:
+            return None
+        return round(100 * (ticks - prev[0]) / TICKS / (now - prev[1]), 1)
+
+    def server_api(self, s):
+        port = s["port"]
+        if not port:
+            return s
+        health, err = ask(port, "/health")
+        s["health"] = (health or {}).get("status") if health else None
+        s["api_error"] = err
+        props, perr = ask(port, "/props")
+        if props:
+            s["role"] = props.get("role") or "server"
+            s["props"] = {
+                "n_ctx": (props.get("default_generation_settings") or {}).get("n_ctx"),
+                "total_slots": props.get("total_slots"),
+                "model_alias": props.get("model_alias"),
+                "model_path": props.get("model_path"),
+                "model_ftype": props.get("model_ftype"),
+                "build": props.get("build_info"),
+                "is_sleeping": props.get("is_sleeping"),
+                "modalities": props.get("modalities"),
+                "template_caps": props.get("chat_template_caps"),
+                "max_instances": props.get("max_instances"),
+                "autoload": props.get("models_autoload"),
+            }
+            sampling = ((props.get("default_generation_settings") or {}).get("params") or {})
+            s["sampling"] = {k: sampling.get(k) for k in ("temperature", "top_k", "top_p", "min_p", "repeat_penalty",
+                                                          "presence_penalty", "dry_multiplier", "xtc_probability")
+                             if k in sampling}
+        elif not err:
+            s["api_error"] = perr
+        if s.get("role") == "router":
+            models, merr = ask(port, "/v1/models")
+            s["router_models"] = [{
+                "id": m.get("id"),
+                "status": (m.get("status") or {}).get("value"),
+                "failed": (m.get("status") or {}).get("failed"),
+                "args": (m.get("status") or {}).get("args"),
+            } for m in (models or {}).get("data", [])]
+            if merr:
+                s["api_error"] = merr
+        elif props and not props.get("is_sleeping") and str(s["args"].get("sleep-idle-seconds", "-1")) in ("-1", "0"):
+            # /slots goes through the server's task queue, which counts as activity: it would keep
+            # a server with --sleep-idle-seconds awake forever. Only asked when it can't sleep.
+            slots, _ = ask(port, "/slots")
+            if isinstance(slots, list):
+                s["slots"] = [{
+                    "id": sl.get("id"),
+                    "busy": sl.get("is_processing"),
+                    "n_ctx": sl.get("n_ctx"),
+                    "prompt_tokens": sl.get("n_prompt_tokens"),
+                    "decoded": (sl.get("next_token") or [{}])[0].get("n_decoded")
+                    if isinstance(sl.get("next_token"), list) else (sl.get("next_token") or {}).get("n_decoded"),
+                } for sl in slots]
+        return s
+
+    def sample(self):
+        with self.lock:
+            gpu = gpus()
+            for g in gpu:
+                g["name"] = g.get("name") or self.names.get(g["pdev"])
+            clients = gpu_clients()
+            now = time.time()
+
+            servers = []
+            for entry in os.scandir("/proc"):
+                if not entry.name.isdigit():
+                    continue
+                argv = cmdline(entry.name)
+                if not argv or os.path.basename(argv[0]) != "llama-server":
+                    continue
+                pid = int(entry.name)
+                st = proc_stat(pid)
+                if not st:
+                    continue
+                servers.append({
+                    "pid": pid, "ppid": st["ppid"], "argv": argv, "args": parse_args(argv),
+                    "unit": unit_of(pid), "rss": st["rss"],
+                    "cpu": self.cpu_percent(pid, st["cpu_ticks"]),
+                    "started": self.boot + st["start_ticks"] / TICKS,
+                    "vram": clients.get(pid, {}).get("vram", 0), "gtt": clients.get(pid, {}).get("gtt", 0),
+                })
+            ports = listening_ports([s["pid"] for s in servers])
+            pids = {s["pid"] for s in servers}
+            for s in servers:
+                s["ports"] = ports.get(s["pid"], [])
+                s["port"] = s["ports"][0] if s["ports"] else None
+                s["parent"] = s["ppid"] if s["ppid"] in pids else None
+                preset = s["args"].get("models-preset")
+                if isinstance(preset, str):
+                    s["preset"] = read_preset(preset)
+            servers = list(self.pool.map(self.server_api, servers))
+            for pid in list(self.prev):
+                if not Path(f"/proc/{pid}").exists():
+                    del self.prev[pid]
+
+            # Every GPU user, biggest first (llama-servers marked)
+            gpu_procs = []
+            for pid, c in sorted(clients.items(), key=lambda kv: -kv[1]["vram"]):
+                if c["vram"] < 1 << 20 and pid not in pids:
+                    continue
+                argv = cmdline(pid)
+                gpu_procs.append({"pid": pid, "name": proc_name(pid, argv), "cmd": " ".join(argv)[:200], "vram": c["vram"],
+                                  "gtt": c["gtt"], "pdev": c["pdev"], "llama": pid in pids, "unit": unit_of(pid)})
+
+            mem = {}
+            for line in (read("/proc/meminfo") or "").splitlines():
+                k, _, v = line.partition(":")
+                mem[k] = int(v.split()[0]) * 1024
+            units = llama_units()
+            return {
+                "time": now,
+                "home": str(HOME),
+                "gpus": gpu,
+                "gpu_procs": gpu_procs,
+                "servers": servers,
+                "units": sorted(units.values(), key=lambda u: u["unit"]),
+                "ram": {"total": mem.get("MemTotal"), "available": mem.get("MemAvailable"),
+                        "swap_total": mem.get("SwapTotal"), "swap_free": mem.get("SwapFree")},
+                "load": (read("/proc/loadavg") or "").split()[:3],
+                "cpus": os.cpu_count(),
+            }
+
+
+# ---------------------------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------------------------
+
+class Handler(SimpleHTTPRequestHandler):
+    models: Models
+    live: Live
+    port: int
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, directory=str(HERE / "public"), **kw)
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _host_ok(self):
+        # Blocks DNS rebinding: only answer to our own loopback names
+        host = (self.headers.get("Host") or "").lower()
+        return host in {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
+
+    def _json(self, data, code=200):
+        body = json.dumps(data).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def end_headers(self):
+        if not self.path.startswith("/api/"):
+            self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._json({"error": "bad host"}, 403)
+        url = urlparse(self.path)
+        if url.path == "/api/live":
+            return self._json(self.live.sample())
+        if url.path == "/api/models":
+            refresh = "refresh=1" in url.query
+            return self._json(self.models.result if (self.models.result and not refresh) else self.models.scan())
+        return super().do_GET()
+
+    def do_POST(self):
+        if not self._host_ok():
+            return self._json({"error": "bad host"}, 403)
+        origin = self.headers.get("Origin")
+        # Through the websites hub (nginx at <hub>/llama-monitor/): the page's address is in X-Forwarded-Host
+        if origin and urlparse(origin).netloc not in {self.headers.get("Host"), self.headers.get("X-Forwarded-Host")}:
+            return self._json({"error": "bad origin"}, 403)
+        if self.headers.get("Content-Type") != "application/json":
+            return self._json({"error": "json only"}, 415)
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        except ValueError:
+            return self._json({"error": "bad json"}, 400)
+
+        # Load / unload a model of a router (only a llama-server router this page found)
+        if self.path == "/api/router":
+            action, port, model = body.get("action"), body.get("port"), body.get("model")
+            if action not in ("load", "unload") or not isinstance(model, str):
+                return self._json({"error": "bad request"}, 400)
+            routers = {s["port"] for s in self.live.sample()["servers"] if s.get("role") == "router"}
+            if port not in routers:
+                return self._json({"error": "no router on that port"}, 404)
+            try:
+                res = http_json(port, f"/models/{action}", timeout=10, body={"model": model})
+            except urllib.error.HTTPError as e:
+                try:
+                    msg = json.loads(e.read()).get("error", {}).get("message")
+                except Exception:  # noqa: BLE001
+                    msg = None
+                return self._json({"error": msg or f"HTTP {e.code}"}, 502)
+            except Exception as e:  # noqa: BLE001
+                return self._json({"error": str(e)}, 502)
+            return self._json({"ok": True, "result": res})
+        return self._json({"error": "not found"}, 404)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--port", type=int, default=8480)
+    p.add_argument("--models", action="append", help="folder with .gguf files (repeatable, default: ~/dev/ai)")
+    args = p.parse_args()
+
+    Handler.models = Models(args.models or [str(HOME / "dev/ai")])
+    Handler.live = Live()
+    Handler.port = args.port
+    threading.Thread(target=Handler.models.scan, daemon=True).start()  # warm the cache
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    print(f"llama-monitor on http://localhost:{args.port}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

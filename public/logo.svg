@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8b5cf6"/>
+      <stop offset=".6" stop-color="#d946ef"/>
+      <stop offset="1" stop-color="#fbbf24"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#g)"/>
+  <!-- A memory chip with a pulse line across it -->
+  <g fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="17" y="17" width="30" height="30" rx="6"/>
+    <path d="M24 11v6M32 11v6M40 11v6M24 47v6M32 47v6M40 47v6M11 24h6M11 32h6M11 40h6M47 24h6M47 32h6M47 40h6"/>
+    <path d="M22 33h5l3-7 4 13 3-6h5"/>
+  </g>
+</svg>
