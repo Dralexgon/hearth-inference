@@ -20,10 +20,14 @@ const drawn = {};       // last HTML per container: only touch the DOM when it c
 
 const GiB = 1024 ** 3, MiB = 1024 ** 2;
 const bytes = (b) => (b == null ? "–" : b >= GiB ? `${(b / GiB).toFixed(b >= 10 * GiB ? 1 : 2)} GiB` : b >= MiB ? `${Math.round(b / MiB)} MiB` : `${Math.round(b / 1024)} KiB`);
-const count = (n) => (n == null ? "–" : n >= 1e9 ? `${(n / 1e9).toFixed(2)} B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} M` : n.toLocaleString("en"));
-const tokens = (n) => (n == null ? "–" : n >= 1024 && n % 1024 === 0 ? `${n / 1024}k` : n.toLocaleString("en"));
+const isNum = (n) => typeof n === "number" && Number.isFinite(n);
+// A number from the server, else its escaped text: never raw HTML in the page
+const numOr = (n, dash = "–") => (n == null ? dash : isNum(n) ? n.toLocaleString("en") : esc(n));
+const count = (n) => (n == null ? "–" : !isNum(n) ? esc(n) : n >= 1e9 ? `${(n / 1e9).toFixed(2)} B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} M` : n.toLocaleString("en"));
+const tokens = (n) => (n == null ? "–" : !isNum(n) ? esc(n) : n >= 1024 && n % 1024 === 0 ? `${n / 1024}k` : n.toLocaleString("en"));
 const pct = (a, b) => (a != null && b ? Math.round((100 * a) / b) : null);
 const tilde = (p) => (live && p && p.startsWith(live.home) ? "~" + p.slice(live.home.length) : p || "");
+const canAct = () => live?.access?.act === true;
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 function since(unix) {
@@ -37,12 +41,12 @@ function since(unix) {
 // A per-layer array (some models change the head count per layer): "8" or "4–16"
 function layers(v) {
   if (v == null) return "–";
-  if (typeof v === "object" && v.array) {
+  if (typeof v === "object" && Array.isArray(v.array) && v.array.every(isNum)) {
     const vals = v.array, lo = Math.min(...vals), hi = Math.max(...vals);
     return lo === hi ? String(lo) : `${lo}–${hi}`;
   }
-  if (typeof v === "object" && v.array_len) return `${v.array_len} values`;
-  return Array.isArray(v) ? layers({ array: v }) : String(v);
+  if (typeof v === "object" && isNum(v.array_len)) return `${v.array_len} values`;
+  return Array.isArray(v) ? layers({ array: v }) : esc(isNum(v) ? v : JSON.stringify(v));
 }
 
 function toast(msg) {
@@ -236,11 +240,11 @@ function serverHtml(s, child = false) {
     ["Unit", s.unit ? `<code>${esc(s.unit)}</code>` : "–"],
     ["Up for", since(s.started)],
     ...(s.role === "router" ? [
-      ["Models at once", p.max_instances ?? "–"],
+      ["Models at once", numOr(p.max_instances)],
       ["Autoload", p.autoload ? "yes" : "no"],
     ] : [
       ["Model", model ? `<code>${esc(model.split("/").pop())}</code>` : "–"],
-      ["Context", p.n_ctx ? `${tokens(p.n_ctx)} tokens${p.total_slots > 1 ? ` · ${p.total_slots} slots` : ""}` : "–"],
+      ["Context", p.n_ctx ? `${tokens(p.n_ctx)} tokens${p.total_slots > 1 ? ` · ${numOr(p.total_slots)} slots` : ""}` : "–"],
       ["Quant", esc(p.model_ftype || "–")],
       ["Vision", p.modalities?.vision ? "yes" : "no"],
     ]),
@@ -257,7 +261,7 @@ function serverHtml(s, child = false) {
 
   if (s.role === "router") {
     if (s.preset?.["*"]) body += `<div class="section"><h3>Preset for every model <small class="muted">[*]</small></h3>${chips(s.preset["*"])}</div>`;
-    if (s.preset) {
+    if (s.preset && canAct()) {
       const set = s.preset["*"]?.["fit-target"];
       body += `<div class="section"><h3>VRAM left free <small class="muted">--fit-target</small></h3>
         <form class="fit-form" data-fit="${s.port}">
@@ -279,7 +283,7 @@ function serverHtml(s, child = false) {
     }
     if (s.slots) {
       body += `<div class="section"><h3>Slots</h3><div class="slots">${s.slots.map((x) =>
-        `<span class="slot" data-tone="${x.busy ? "violet" : "slate"}">#${x.id} ${x.busy ? "working" : "idle"}${x.prompt_tokens ? ` · ${tokens(x.prompt_tokens)} prompt tokens` : ""}${x.busy && x.decoded ? ` · ${x.decoded} out` : ""}</span>`).join("")}</div></div>`;
+        `<span class="slot" data-tone="${x.busy ? "violet" : "slate"}">#${numOr(x.id)} ${x.busy ? "working" : "idle"}${x.prompt_tokens ? ` · ${tokens(x.prompt_tokens)} prompt tokens` : ""}${x.busy && x.decoded ? ` · ${numOr(x.decoded)} out` : ""}</span>`).join("")}</div></div>`;
     } else if (!p.is_sleeping && s.props) {
       body += `<p class="hint">Slots aren't polled: asking for them counts as activity and would keep this model from sleeping (<code>--sleep-idle-seconds ${esc(s.args["sleep-idle-seconds"])}</code>).</p>`;
     }
@@ -312,7 +316,7 @@ function routerModelsHtml(s) {
   const rm = s.router_models || [];
   return `<div class="router-models router-models--head">${rm.map((m) => {
       const tone = m.status === "loaded" ? "emerald" : m.status === "loading" ? "amber" : m.failed ? "rose" : "slate";
-      const btn = m.status === "loaded" || m.status === "loading"
+      const btn = !canAct() ? "" : m.status === "loaded" || m.status === "loading"
         ? `<button class="btn btn-small" data-router="${s.port}" data-action="unload" data-model="${esc(m.id)}">Unload</button>`
         : `<button class="btn btn-small" data-router="${s.port}" data-action="load" data-model="${esc(m.id)}">Load</button>`;
       return `<div class="router-model"><span class="dot" data-tone="${tone}"></span><code>${esc(m.id)}</code><span class="muted">${esc(m.status || "?")}${m.failed ? " (failed)" : ""}</span>${btn}</div>`;
@@ -417,21 +421,21 @@ function modelBody(m, use) {
     ["File size", bytes(m.size)],
     ["Architecture", `<code>${esc(m.arch)}</code>`],
     ["Trained context", m.context_length ? `${tokens(m.context_length)} tokens` : "–"],
-    ["Layers", m.layers ?? "–"],
-    ["Embedding", m.embedding ?? "–"],
+    ["Layers", numOr(m.layers)],
+    ["Embedding", numOr(m.embedding)],
     ["Feed forward", layers(m.feed_forward)],
     ["Heads / KV heads", m.heads != null ? `${layers(m.heads)} / ${layers(m.kv_heads)}` : "–"],
-    ["Head size", m.key_length ?? "–"],
-    ...(m.experts ? [["Experts", `${m.experts_used ?? "?"} active of ${m.experts}`]] : []),
+    ["Head size", numOr(m.key_length)],
+    ...(m.experts ? [["Experts", `${numOr(m.experts_used, "?")} active of ${numOr(m.experts)}`]] : []),
     ...(m.sliding_window ? [["Sliding window", `${tokens(m.sliding_window)} tokens`]] : []),
-    ["Vocabulary", m.vocab ? `${m.vocab.toLocaleString("en")} (${esc(m.tokenizer)})` : "–"],
-    ...(m.rope_base ? [["RoPE base", m.rope_base.toLocaleString("en")]] : []),
+    ["Vocabulary", m.vocab ? `${numOr(m.vocab)} (${esc(m.tokenizer)})` : "–"],
+    ...(m.rope_base ? [["RoPE base", numOr(m.rope_base)]] : []),
     ["Licence", esc(m.license || "–")],
     ...(m.author ? [["Author", esc(m.author)]] : []),
     ...(m.quantized_by ? [["Quantized by", esc(m.quantized_by)]] : []),
-    ...(m.base_model ? [["Base model", m.base_model_repo ? `<a href="${esc(m.base_model_repo)}" target="_blank" rel="noopener">${esc(m.base_model)}</a>` : esc(m.base_model)]] : []),
+    ...(m.base_model ? [["Base model", /^https:\/\//i.test(m.base_model_repo || "") ? `<a href="${esc(m.base_model_repo)}" target="_blank" rel="noopener">${esc(m.base_model)}</a>` : esc(m.base_model)]] : []),
     ["Modified", new Date(m.mtime * 1000).toLocaleDateString()],
-    ["Tensors", `${m.tensors} · GGUF v${m.gguf_version}`],
+    ["Tensors", `${numOr(m.tensors)} · GGUF v${numOr(m.gguf_version)}`],
   ];
   let html = `<dl class="kv">${facts.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl>`;
 
@@ -534,6 +538,10 @@ async function tick() {
     drawServers();
     drawModels(); // its "In VRAM" badges follow the servers
     drawGpuProcs();
+    drawDownloads();
+    // Read-only visitors (through the hub, not signed in): no Add model / Rescan
+    $("#add-model").hidden = $("#rescan").hidden = !canAct();
+    if (!canAct()) $("#add-form").hidden = true;
     $("#info").textContent = `Updated ${new Date(live.time * 1000).toLocaleTimeString()}${models ? ` · models read from ${models.roots.map(tilde).join(", ")}` : ""}`;
   } catch (e) {
     $("#info").textContent = `Can't reach the server: ${e.message}`;
@@ -615,6 +623,81 @@ document.addEventListener("submit", (e) => {
 document.addEventListener("click", (e) => {
   const btn = e.target.closest("[data-fit-reset]");
   if (btn) setFit(btn.closest("[data-fit]"), null);
+});
+
+// ---------- Add model ----------
+
+const finished = new Set(); // downloads already seen done: the models are rescanned once each
+
+function drawDownloads() {
+  $("#add-dest").textContent = live.download_folder ? `into ${tilde(live.download_folder)}` : "";
+  const list = live.downloads || [];
+  if (list.some((d) => d.state === "done" && !finished.has(d.id))) {
+    list.filter((d) => d.state === "done").forEach((d) => finished.add(d.id));
+    loadModels();
+  }
+  paint("#downloads", list.length ? `<div class="downloads">${list.map((d) => {
+    const p = d.total ? Math.min(100, (100 * d.done) / d.total) : null;
+    const tone = { done: "emerald", failed: "rose", cancelled: "slate" }[d.state] || "sky";
+    const parts = d.files.length > 1 ? ` <span class="muted">part ${d.files.indexOf(d.file) + 1} of ${d.files.length}</span>` : "";
+    const left = d.speed && d.total ? ` · ${Math.ceil((d.total - d.done) / d.speed / 60)} min left` : "";
+    const info = {
+      waiting: "Starting…",
+      downloading: `${bytes(d.done)}${d.total ? ` of ${bytes(d.total)}` : ""}${d.speed ? ` · ${bytes(d.speed)}/s` : ""}${left}`,
+      done: `Done · ${bytes(d.done)}`,
+      failed: d.error || "Failed",
+      cancelled: "Stopped: give the link again to resume",
+    }[d.state];
+    const active = d.state === "waiting" || d.state === "downloading";
+    return `<div class="download" data-tone="${tone}">
+      <div class="download__head"><code>${esc(d.file)}</code>${parts}
+        ${canAct() ? `<button class="btn btn-small ${active ? "" : "btn-ghost"}" type="button" data-cancel="${d.id}">${active ? "Stop" : "Clear"}</button>` : ""}</div>
+      <div class="download__bar"><span style="width:${p ?? (d.state === "done" ? 100 : 0)}%"></span></div>
+      <p class="${d.state === "failed" ? "error" : "hint"}">${esc(info)}${p != null && active ? ` · ${Math.floor(p)}%` : ""}</p>
+    </div>`;
+  }).join("")}</div>` : "");
+}
+
+$("#add-model").addEventListener("click", () => {
+  const form = $("#add-form");
+  form.hidden = !form.hidden;
+  $("#add-model").setAttribute("aria-expanded", String(!form.hidden));
+  if (!form.hidden) $("#add-url").focus();
+});
+
+$("#add-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = e.submitter;
+  btn.disabled = true;
+  try {
+    await getJson("api/download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: $("#add-url").value }),
+    });
+    $("#add-url").value = "";
+    toast("Download started");
+  } catch (err) {
+    toast(`Can't download: ${err.message}`);
+  }
+  btn.disabled = false;
+  tick();
+});
+
+document.addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-cancel]");
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    await getJson("api/download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cancel: Number(btn.dataset.cancel) }),
+    });
+  } catch (err) {
+    toast(err.message);
+  }
+  tick();
 });
 
 $("#kinds").addEventListener("click", (e) => {

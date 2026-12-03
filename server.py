@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """llama-monitor: a local page to watch my llama.cpp models, servers and VRAM.
 
-Run:  python3 server.py [--port 8480] [--models ~/dev/ai ...]
+Run:  python3 server.py [--port 8480] [--models ~/dev/ai ...] [--download-to ~/dev/ai/llama/models]
 Then open http://localhost:8480
 
-What it reads (nothing is written, except the router's load / unload buttons):
+What it reads (it only writes the router's load / unload, its fit-target, and the models
+downloaded with "Add model"):
   - every .gguf under the model folders, with its metadata (parsed from the GGUF header)
   - every llama-server process (/proc), its arguments, its listening port and its API
     (/props, /slots, the router's /v1/models)
@@ -20,11 +21,13 @@ import json
 import os
 import re
 import shlex
+import shutil
 import struct
 import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -161,13 +164,32 @@ def proc_name(pid, argv):
     return base or read(f"/proc/{pid}/comm") or "?"
 
 
+def number(v):
+    """v if it's a number, a list of numbers or {"array_len": n}, else None. The header says
+    each value's type, so a file could put text (even HTML) where a number belongs."""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v
+    if isinstance(v, list) and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v):
+        return v
+    if isinstance(v, dict):
+        if isinstance(v.get("array_len"), int):
+            return {"array_len": v["array_len"]}
+        if "array" in v and number(v["array"]) is not None:
+            return {"array": v["array"]}
+    return None
+
+
+def text(v):
+    return v if isinstance(v, str) else None
+
+
 def summarize(path, info):
     """The fields the page shows, out of the raw metadata."""
     m = info["meta"]
-    arch = m.get("general.architecture", "?")
-    a = lambda k: m.get(f"{arch}.{k}")  # noqa: E731
-    ftype = m.get("general.file_type")
-    template = m.get("tokenizer.chat_template") or ""
+    arch = text(m.get("general.architecture")) or "?"
+    a = lambda k: number(m.get(f"{arch}.{k}"))  # noqa: E731
+    ftype = number(m.get("general.file_type"))
+    template = text(m.get("tokenizer.chat_template")) or ""
     kind = "llm"
     if arch == "clip" or m.get("general.type") == "mmproj" or "mmproj" in path.name.lower():
         kind = "mmproj"
@@ -176,10 +198,10 @@ def summarize(path, info):
     heads = a("attention.head_count")
     kv_heads = a("attention.head_count_kv")
     flat = lambda v: v["array"] if isinstance(v, dict) and "array" in v else v  # noqa: E731
-    tokens = m.get("tokenizer.ggml.tokens")
+    tokens = number(m.get("tokenizer.ggml.tokens"))
     return {
         "kind": kind,
-        "name": model_name(m.get("general.name"), path),
+        "name": model_name(text(m.get("general.name")), path),
         "arch": arch,
         "basename": m.get("general.basename"),
         "size_label": m.get("general.size_label"),
@@ -210,10 +232,15 @@ def summarize(path, info):
         "author": m.get("general.author") or m.get("general.organization"),
         "quantized_by": m.get("general.quantized_by"),
         "base_model": m.get("general.base_model.0.name"),
-        "base_model_repo": m.get("general.base_model.0.repo_url"),
-        "repo": m.get("general.repo_url") or m.get("general.source.url"),
+        "base_model_repo": https_only(m.get("general.base_model.0.repo_url")),
+        "repo": https_only(m.get("general.repo_url") or m.get("general.source.url")),
         "meta": {k: v for k, v in m.items() if k != "tokenizer.chat_template"},
     }
+
+
+def https_only(url):
+    """A link from the metadata, only if it's https:// (no javascript: in an href)."""
+    return url if isinstance(url, str) and url.lower().startswith("https://") else None
 
 
 class Models:
@@ -258,6 +285,168 @@ class Models:
                 })
             self.result = {"models": models, "roots": [str(r) for r in self.roots], "scanned": time.time()}
             return self.result
+
+
+# ---------------------------------------------------------------------------
+# Downloads (the "Add model" button)
+# ---------------------------------------------------------------------------
+
+SHARD = re.compile(r"^(.*-)(\d{5})-of-(\d{5})(\.gguf)$")
+HF_HOSTS = {"huggingface.co", "hf.co"}
+HF_TOKEN = Path(os.environ.get("HF_TOKEN_PATH", "~/.cache/huggingface/token")).expanduser()
+
+
+def gguf_urls(url):
+    """The files to download for a .gguf link: [(url, file name)]. A Hugging Face page link
+    (/blob/) becomes its download link (/resolve/), and a split model (-00001-of-00003.gguf)
+    brings all its parts. Raises ValueError for anything else."""
+    u = urlparse(url.strip())
+    if u.scheme != "https" or not u.netloc:
+        raise ValueError("give an https:// link to a .gguf file")
+    path = u.path
+    if u.netloc in HF_HOSTS:
+        path = path.replace("/blob/", "/resolve/", 1)
+    name = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+    if not name.lower().endswith(".gguf") or "/" in name or name.startswith("."):
+        raise ValueError("the link must end with a .gguf file name")
+    base = f"https://{u.netloc}{path.rsplit('/', 1)[0]}/"
+    if m := SHARD.match(name):
+        count = int(m[3])
+        if not 1 <= count <= 99:
+            raise ValueError("too many parts")
+        names = [f"{m[1]}{i:05d}-of-{m[3]}{m[4]}" for i in range(1, count + 1)]
+    else:
+        names = [name]
+    return [(base + urllib.parse.quote(n), n) for n in names]
+
+
+class SameHostAuth(urllib.request.HTTPRedirectHandler):
+    """urllib keeps every header on a redirect: drop the Hugging Face token when it leaves the
+    host it was meant for (HF's CDN links are signed, they don't need it)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urlparse(newurl).netloc != urlparse(req.full_url).netloc:
+            new.remove_header("Authorization")
+        return new
+
+
+OPENER = urllib.request.build_opener(SameHostAuth)
+
+
+class Downloads:
+    """Downloads into one folder, each in a thread. A file is written as <name>.part (a link
+    given again resumes it) and renamed when complete, then the models are rescanned."""
+
+    def __init__(self, folder, models):
+        self.folder = Path(folder).expanduser()
+        self.models = models
+        self.items = {}  # id -> state, shown on the page
+        self.lock = threading.Lock()
+        self.next_id = 1
+
+    def list(self):
+        with self.lock:
+            return [{k: v for k, v in d.items() if not k.startswith("_")} for d in self.items.values()]
+
+    def add(self, url):
+        files = gguf_urls(url)
+        self.folder.mkdir(parents=True, exist_ok=True)
+        with self.lock:
+            busy = {d["file"] for d in self.items.values() if d["state"] in ("waiting", "downloading")}
+            todo = [(u, n) for u, n in files if n not in busy and not (self.folder / n).exists()]
+            if not todo:
+                raise ValueError("already there" if all((self.folder / n).exists() for _, n in files) else "already downloading")
+            # A stopped or failed try of these files is replaced by this one
+            names = {n for _, n in todo}
+            for old in [i for i, d in self.items.items() if names & set(d["files"])]:
+                del self.items[old]
+            d = {"id": self.next_id, "url": url, "file": todo[0][1], "files": [n for _, n in todo],
+                 "folder": str(self.folder), "state": "waiting", "done": 0, "total": None,
+                 "speed": 0, "error": None, "started": time.time(), "_cancel": threading.Event()}
+            self.items[self.next_id] = d
+            self.next_id += 1
+        threading.Thread(target=self._run, args=(d, todo), daemon=True).start()
+        return d["id"]
+
+    def cancel(self, id_):
+        with self.lock:
+            d = self.items.get(id_)
+            if not d:
+                return False
+            if d["state"] in ("waiting", "downloading"):
+                d["_cancel"].set()
+            else:
+                del self.items[id_]  # a finished one: just clears it from the list
+            return True
+
+    def _run(self, d, todo):
+        try:
+            sizes = [self._size(u) for u, _ in todo]
+            d["total"] = sum(sizes) if None not in sizes else None
+            free = shutil.disk_usage(self.folder).free
+            if d["total"] and d["total"] - self._partial(todo) > free - (1 << 30):
+                raise OSError(f"not enough disk space ({free >> 30} GiB free)")
+            d["state"] = "downloading"
+            done_before = 0
+            for (url, name), size in zip(todo, sizes):
+                d["file"] = name
+                self._fetch(d, url, name, done_before)
+                done_before += (self.folder / name).stat().st_size
+            d["state"] = "done"
+        except Exception as e:  # noqa: BLE001
+            d["state"] = "cancelled" if d["_cancel"].is_set() else "failed"
+            if not d["_cancel"].is_set():
+                d["error"] = str(e)
+        d["speed"] = 0
+        self.models.scan()
+
+    def _request(self, url, **headers):
+        if urlparse(url).netloc in HF_HOSTS:
+            try:
+                if token := HF_TOKEN.read_text().strip():
+                    headers["Authorization"] = f"Bearer {token}"  # gated models
+            except OSError:
+                pass
+        return urllib.request.Request(url, headers={"User-Agent": "llama-monitor", **headers})
+
+    def _size(self, url):
+        req = self._request(url)
+        req.method = "HEAD"
+        try:
+            with OPENER.open(req, timeout=20) as res:
+                n = res.headers.get("Content-Length")
+                return int(n) if n else None
+        except urllib.error.HTTPError as e:
+            raise OSError({401: "this model needs a Hugging Face login (gated)",
+                           403: "access refused (gated model?)", 404: "no file at this link"}.get(e.code, f"HTTP {e.code}")) from None
+
+    def _partial(self, todo):
+        return sum((self.folder / (n + ".part")).stat().st_size for _, n in todo if (self.folder / (n + ".part")).exists())
+
+    def _fetch(self, d, url, name, done_before):
+        part = self.folder / (name + ".part")
+        have = part.stat().st_size if part.exists() else 0
+        req = self._request(url, **({"Range": f"bytes={have}-"} if have else {}))
+        with OPENER.open(req, timeout=30) as res:
+            if have and res.status != 206:
+                have = 0  # the server ignored the range: start over
+            last_t, last_n = time.time(), done_before + have
+            with open(part, "ab" if have else "wb") as f:
+                while chunk := res.read(1 << 20):
+                    if d["_cancel"].is_set():
+                        raise InterruptedError
+                    f.write(chunk)
+                    have += len(chunk)
+                    d["done"] = done_before + have
+                    now = time.time()
+                    if now - last_t >= 1:
+                        d["speed"] = (d["done"] - last_n) / (now - last_t)
+                        last_t, last_n = now, d["done"]
+        if open(part, "rb").read(4) != b"GGUF":
+            part.unlink()
+            raise OSError(f"{name} isn't a GGUF file (an error page?)")
+        os.replace(part, self.folder / name)
 
 
 # ---------------------------------------------------------------------------
@@ -557,9 +746,22 @@ class Live:
     def __init__(self):
         self.prev = {}  # pid -> (cpu_ticks, time)
         self.lock = threading.Lock()
+        self.sample_lock = threading.Lock()
         self.names = lspci_names()
         self.boot = time.time() - float(read("/proc/uptime", "0").split()[0])
         self.pool = ThreadPoolExecutor(8)
+        self.last = (0.0, None)  # (monotonic time, sample): shared by every request for 1 s
+
+    def sample(self):
+        """The latest sample, at most 1 s old: polling it can't make the server scan /proc
+        and ask every llama-server more than once a second."""
+        with self.lock:
+            if self.last[1] is not None and time.monotonic() - self.last[0] < 1:
+                return self.last[1]
+        data = self._sample()
+        with self.lock:
+            self.last = (time.monotonic(), data)
+        return data
 
     def cpu_percent(self, pid, ticks):
         now = time.monotonic()
@@ -623,8 +825,8 @@ class Live:
                 } for sl in slots]
         return s
 
-    def sample(self):
-        with self.lock:
+    def _sample(self):
+        with self.sample_lock:
             gpu = gpus()
             for g in gpu:
                 g["name"] = g.get("name") or self.names.get(g["pdev"])
@@ -695,9 +897,81 @@ class Live:
 # HTTP
 # ---------------------------------------------------------------------------
 
+# Who may do what. A request straight to 127.0.0.1:8480 comes from this PC: everything. One
+# through the websites hub (nginx always sets X-Forwarded-Proto) is from anyone on the internet
+# once the site is public, so the hub says who it is (GET /api/me with its hub_session cookie):
+#   "private"            sees everything (paths, command lines, downloads)
+#   "private" + "start"  may also act: load / unload, fit-target, Add model, Rescan
+# Everyone else gets a read-only page without the private details. The hub not answering = nobody.
+HUB_ME = os.environ.get("LLAMA_MONITOR_HUB_ME", "http://127.0.0.1:7420/api/me")
+NOBODY = {"full": False, "act": False, "login": None}
+FULL = {"full": True, "act": True, "login": None}
+_viewers = {}  # Cookie header -> (time, access): /api/live is polled every 2 s
+_viewers_lock = threading.Lock()
+
+
+def hub_access(cookie):
+    if not cookie:
+        return NOBODY
+    with _viewers_lock:
+        hit = _viewers.get(cookie)
+        if hit and time.monotonic() - hit[0] < 10:
+            return hit[1]
+    try:
+        req = urllib.request.Request(HUB_ME, headers={"Cookie": cookie})
+        with urllib.request.urlopen(req, timeout=3) as res:
+            me = json.loads(res.read())
+        perms = set(me.get("perms") or [])
+        access = {"full": "private" in perms, "act": {"private", "start"} <= perms, "login": me.get("login")}
+    except Exception:  # noqa: BLE001
+        return NOBODY  # not cached: the next request asks again
+    with _viewers_lock:
+        if len(_viewers) > 1000:
+            _viewers.clear()
+        _viewers[cookie] = (time.monotonic(), access)
+    return access
+
+
+def redact(value):
+    """For visitors: the home folder becomes ~ everywhere in the answer."""
+    home = str(HOME)
+    if isinstance(value, str):
+        return value.replace(home, "~")
+    if isinstance(value, list):
+        return [redact(v) for v in value]
+    if isinstance(value, dict):
+        return {redact(k): redact(v) for k, v in value.items()}
+    return value
+
+
+SECRET_ARGS = {"api-key", "api-key-file", "hf-token", "ssl-key-file", "ssl-cert-file"}
+
+
+def public_live(data):
+    """/api/live as a visitor sees it: no other apps' command lines, unit files, download links
+    or key file paths, and ~ instead of the home folder."""
+    def server(s):
+        s = {k: v for k, v in s.items() if k != "argv"}
+        s["args"] = {k: v for k, v in s["args"].items() if k not in SECRET_ARGS}
+        s["argv"] = ["llama-server", *(f"--{k}" if v is True else f"--{k} {v}" for k, v in s["args"].items())]
+        return s
+    return redact({
+        **data,
+        "home": "~",
+        "servers": [server(s) for s in data["servers"]],
+        "gpu_procs": [{k: v for k, v in p.items() if k not in ("cmd", "unit")} for p in data["gpu_procs"]],
+        "units": [{"unit": u["unit"], "description": u["description"], "state": u.get("state"),
+                   "sub": u.get("sub"), "argv": [a for a in u["argv"] if "api-key" not in a and "token" not in a]}
+                  for u in data["units"]],
+        "downloads": [],
+        "download_folder": None,
+    })
+
+
 class Handler(SimpleHTTPRequestHandler):
     models: Models
     live: Live
+    downloads: "Downloads"
     port: int
 
     def __init__(self, *a, **kw):
@@ -710,6 +984,11 @@ class Handler(SimpleHTTPRequestHandler):
         # Blocks DNS rebinding: only answer to our own loopback names
         host = (self.headers.get("Host") or "").lower()
         return host in {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
+
+    def _access(self):
+        if not any(self.headers.get(h) for h in ("X-Forwarded-Proto", "X-Forwarded-Host", "X-Forwarded-For")):
+            return FULL  # straight from this PC
+        return hub_access(self.headers.get("Cookie"))
 
     def _json(self, data, code=200):
         body = json.dumps(data).encode()
@@ -729,16 +1008,25 @@ class Handler(SimpleHTTPRequestHandler):
         if not self._host_ok():
             return self._json({"error": "bad host"}, 403)
         url = urlparse(self.path)
+        if url.path.startswith("/api/"):
+            access = self._access()
+            you = {"access": {"full": access["full"], "act": access["act"]}}
         if url.path == "/api/live":
-            return self._json(self.live.sample())
+            data = {**self.live.sample(), "downloads": self.downloads.list(),
+                    "download_folder": str(self.downloads.folder)}
+            return self._json({**(data if access["full"] else public_live(data)), **you})
         if url.path == "/api/models":
-            refresh = "refresh=1" in url.query
-            return self._json(self.models.result if (self.models.result and not refresh) else self.models.scan())
+            # A rescan reads every folder under the roots: only for the ones who may act
+            refresh = "refresh=1" in url.query and access["act"]
+            data = self.models.result if (self.models.result and not refresh) else self.models.scan()
+            return self._json({**(data if access["full"] else redact(data)), **you})
         return super().do_GET()
 
     def do_POST(self):
         if not self._host_ok():
             return self._json({"error": "bad host"}, 403)
+        if not self._access()["act"]:
+            return self._json({"error": "read-only: sign in on the hub (with the start permission) to do this"}, 403)
         origin = self.headers.get("Origin")
         # Through the websites hub (nginx at <hub>/llama-monitor/): the page's address is in X-Forwarded-Host
         if origin and urlparse(origin).netloc not in {self.headers.get("Host"), self.headers.get("X-Forwarded-Host")}:
@@ -796,6 +1084,17 @@ class Handler(SimpleHTTPRequestHandler):
             if loaded:
                 threading.Thread(target=reload_models, args=(port, loaded), daemon=True).start()
             return self._json({"ok": True, "reloaded": loaded})
+
+        # Add model: download a .gguf link (with its other parts), or cancel / clear one
+        if self.path == "/api/download":
+            if isinstance(body.get("cancel"), int):
+                return self._json({"ok": self.downloads.cancel(body["cancel"])})
+            if not isinstance(body.get("url"), str):
+                return self._json({"error": "bad request"}, 400)
+            try:
+                return self._json({"ok": True, "id": self.downloads.add(body["url"])})
+            except (ValueError, OSError) as e:
+                return self._json({"error": str(e)}, 400)
         return self._json({"error": "not found"}, 404)
 
 
@@ -803,9 +1102,12 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--port", type=int, default=8480)
     p.add_argument("--models", action="append", help="folder with .gguf files (repeatable, default: ~/dev/ai)")
+    p.add_argument("--download-to", default=str(HOME / "dev/ai/llama/models"),
+                   help="where Add model downloads (default: ~/dev/ai/llama/models)")
     args = p.parse_args()
 
     Handler.models = Models(args.models or [str(HOME / "dev/ai")])
+    Handler.downloads = Downloads(args.download_to, Handler.models)
     Handler.live = Live()
     Handler.port = args.port
     threading.Thread(target=Handler.models.scan, daemon=True).start()  # warm the cache

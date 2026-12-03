@@ -376,6 +376,25 @@ footer {
 .field:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent); }
 .field input { width: 7ch; padding: 5px 0 5px 10px; border: 0; background: none; outline: none; color: var(--fg); font-variant-numeric: tabular-nums; }
 
+.add-form { display: grid; gap: 8px; margin-bottom: 14px; font-size: 0.9rem; }
+.add-form .hint { margin: 0; }
+.add-row { display: flex; gap: 8px; }
+.add-row input {
+  flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--surface); padding: 8px 12px; font-size: 0.875rem; outline: none;
+  transition: all 200ms var(--ease-smooth);
+}
+.add-row input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent); }
+
+.downloads { display: grid; gap: 8px; margin-bottom: 14px; }
+.download { padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.download__head { display: flex; align-items: center; gap: 8px; font-size: 0.85rem; }
+.download__head code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.download__head .btn { margin-left: auto; }
+.download__bar { height: 6px; margin: 8px 0 6px; border-radius: 999px; background: var(--raised); overflow: hidden; }
+.download__bar span { display: block; height: 100%; background: var(--tint); transition: width 600ms var(--ease-smooth); }
+.download .hint, .download .error { margin: 0; font-variant-numeric: tabular-nums; }
+
 .router-models { display: grid; gap: 6px; }
 .router-model {
   display: grid; grid-template-columns: 8px minmax(0, 1fr) auto auto; gap: 10px; align-items: center;

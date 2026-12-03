@@ -27,9 +27,25 @@ are in VRAM right now, and the state of the GPU.
   experts, vocabulary, licence, base model, weights by tensor type, chat template, all metadata.
   **Used by** shows which server runs it, which router preset offers it (with the settings it gets),
   and which unit uses it. Other folders: `./run.sh --models ~/a --models /b`. Change the port with `--port`.
+- **Add model**: paste a `.gguf` link (a Hugging Face file page or download link) and it downloads into
+  `~/dev/ai/llama/models` (`--download-to` to change it), with progress, speed and time left, then
+  rescans. A split model (`-00001-of-00003.gguf`) brings all its parts. The file is written as
+  `.part` until complete: **Stop** keeps it, and the same link given again resumes it. It checks the
+  disk space first, and sends `~/.cache/huggingface/token` to Hugging Face when there is one (gated models).
 - The router has an API key (its public Funnel: `~/dev/ai/llama-funnel`): the monitor sends the
   one in `~/dev/ai/llama-funnel/api-key` (or `$LLAMA_API_KEY_FILE`) when it exists.
-- The only things it writes are the router's load / unload and the `fit-target` in its preset. It only listens on `127.0.0.1` and checks
-  the `Host` header (DNS rebinding); POSTs check the `Origin`. On the hub it's a private site.
+- The only things it writes are the router's load / unload, the `fit-target` in its preset, and
+  the models it downloads. It only listens on `127.0.0.1` and checks
+  the `Host` header (DNS rebinding); POSTs check the `Origin`.
+- **Who can do what.** Straight on `127.0.0.1:8480` (this PC): everything. Through the websites hub
+  (nginx adds `X-Forwarded-Proto`), the hub says who is looking (its `/api/me`, with the
+  `hub_session` cookie; `$LLAMA_MONITOR_HUB_ME` to change it): `private` sees everything,
+  `private` + `start` may also load / unload, set the fit-target, add models and rescan. Everyone
+  else (the site made public on the hub) gets a read-only page: no buttons, every POST refused, no
+  other apps' command lines, unit files, downloads or key file paths, and `~` instead of the home
+  folder. The hub not answering counts as nobody.
+- GGUF metadata is only shown as numbers where numbers belong, and escaped everywhere: a file's
+  header could hold HTML, and the page shares the hub's address. Links from it are `https://` only.
+  The Hugging Face token isn't sent on when a download redirects to another host.
 
 Made by Dralexgon.

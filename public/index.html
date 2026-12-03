@@ -28,7 +28,7 @@
         <button id="pause" class="btn btn-ghost" type="button" title="Stop or resume the live updates (every 2 s)">
           <span class="live-dot"></span><span id="pause-label">Live</span>
         </button>
-        <button id="rescan" class="btn btn-primary" type="button" title="Look for new or changed .gguf files">Rescan models</button>
+        <button id="rescan" class="btn btn-primary" type="button" hidden title="Look for new or changed .gguf files">Rescan models</button>
       </div>
     </header>
 
@@ -46,7 +46,17 @@
         <input id="search" type="search" placeholder="Search a name, file, architecture or quant…" autocomplete="off">
       </label>
       <div class="segmented" id="kinds" role="group" aria-label="Kind of model"></div>
+      <button id="add-model" class="btn btn-primary" type="button" hidden aria-expanded="false" aria-controls="add-form">Add model</button>
     </div>
+    <form class="panel add-form" id="add-form" hidden>
+      <label for="add-url"><b>Download a .gguf</b> <span class="muted" id="add-dest"></span></label>
+      <div class="add-row">
+        <input id="add-url" type="url" required placeholder="https://huggingface.co/<user>/<repo>/resolve/main/<model>.gguf" autocomplete="off" spellcheck="false">
+        <button class="btn btn-primary" type="submit">Download</button>
+      </div>
+      <p class="hint">A Hugging Face file link (its page or its download link). A split model (<code>-00001-of-00003.gguf</code>) brings all its parts. Stopped downloads resume when the link is given again.</p>
+    </form>
+    <div id="downloads"></div>
     <div id="models"><p class="status">Reading the GGUF files…</p></div>
 
     <h2 class="section-title">Everything on the GPU</h2>
