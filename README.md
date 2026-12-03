@@ -3,7 +3,7 @@
 A local page to watch my llama.cpp setup: every GGUF model I have, how it's set up, which ones
 are in VRAM right now, and the state of the GPU.
 
-- Run `./run.sh` (or **▶ Start** on its card in [my-websites](https://github.com/Dralexgon/my-websites)), then open
+- Run `./run.sh` (or **▶ Start** on its card in [Alex's portal](https://github.com/Dralexgon/my-websites)), then open
   <http://localhost:8480>. Python standard library only, no build step. Live data refreshes every
   2 s (**Live** pauses it, and it stops while the tab is hidden).
 - **Tiles + VRAM bar**: VRAM used / free, GPU busy, temperature, power, GTT, RAM, from the amdgpu
