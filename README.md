@@ -31,8 +31,8 @@ two apps can't fill the VRAM at once.
   written as `.part` until complete: **Stop** keeps it, and the same link given again resumes it.
   It checks the disk space first, and sends `~/.cache/huggingface/token` to Hugging Face when there
   is one (gated models), never to another host after a redirect.
-- **Outside llama-swap**: apps that still run their own `llama-server` / `sd-server` (Fireside,
-  Nova…) and every process using the GPU.
+- **Outside llama-swap**: any `llama-server` / `sd-server` started without it, and every process
+  using the GPU.
 - llama-swap has an API key (its public Funnel: `~/dev/ai/llama-funnel`): the monitor sends the one
   in `~/dev/ai/llama-funnel/api-key` (or `$LLAMA_API_KEY_FILE`) when it exists.
 - The only things it changes are llama-swap's load / unload / cancel and the files it downloads.

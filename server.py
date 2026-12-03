@@ -11,7 +11,7 @@ on demand. This page shows
   - the last requests (tokens/s, durations) and each model's log
   - every model file on disk: .gguf anywhere under ~/dev/ai, and the image models
     (.safetensors / .gguf) in the image folder, read from their headers
-  - llama-servers / sd-servers running outside llama-swap (Fireside, Nova…) and their units
+  - llama-servers / sd-servers running outside llama-swap and their units
 What it changes: load / unload a model, cancel a request, download a model file.
 
 Only listens on 127.0.0.1 and checks the Host header. Standard library only.
@@ -56,7 +56,7 @@ IMAGE_EXT = {".safetensors", ".gguf", ".ckpt", ".pt", ".pth"}
 # Folders never walked into while looking for model files.
 SKIP_NAMES = {"node_modules", "__pycache__", ".venv", "venv", "site-packages", ".git", "target", "output", "input"}
 
-# Where llama-server units can be (the nix ones, mine, and the transient ones Fireside / Nova write).
+# Where llama-server units can be (the nix ones, mine, and transient ones in /run/user).
 UNIT_DIRS = [
     HOME / ".config/systemd/user",
     Path(f"/run/user/{UID}/systemd/user"),
@@ -741,7 +741,7 @@ class Swap:
 
 
 # Which app sent a request, from its User-Agent
-CLIENTS = [(r"^imagegen", "imagegen"), (r"opencode|ai-sdk", "opencode"), (r"^fireside", "Fireside"),
+CLIENTS = [(r"^imagegen", "imagegen"), (r"opencode|ai-sdk", "opencode"), (r"^fireside", "Fireside"), (r"^nova", "Nova"),
            (r"^models-monitor", "Models monitor"), (r"^curl", "curl"), (r"Python-urllib", "a Python script"),
            (r"Mozilla", "a browser")]
 
