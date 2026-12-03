@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-"""llama-monitor: a local page to watch my llama.cpp models, servers and VRAM.
+"""Models monitor: what holds my GPU, what waits for it, and every model file I have.
 
-Run:  python3 server.py [--port 8480] [--models ~/dev/ai ...] [--download-to ~/dev/ai/llama/models]
+Run:  python3 server.py [--port 8480] [--swap http://127.0.0.1:8094]
 Then open http://localhost:8480
 
-What it reads (it only writes the router's load / unload, its fit-target, and the models
-downloaded with "Add model"):
-  - every .gguf under the model folders, with its metadata (parsed from the GGUF header)
-  - every llama-server process (/proc), its arguments, its listening port and its API
-    (/props, /slots, the router's /v1/models)
-  - the llama-server units (user units, transient ones included), running or not
-  - the GPU (amdgpu sysfs) and the VRAM of each process (DRM fdinfo)
+The models run in llama-swap (`llm.nix` in ~/dotfiles): one model in the VRAM at a time, loaded
+on demand. This page shows
+  - the GPU (amdgpu sysfs) and what each process holds in its VRAM (DRM fdinfo)
+  - llama-swap's models, their state, and the requests in flight or waiting (its event stream)
+  - the last requests (tokens/s, durations) and each model's log
+  - every model file on disk: .gguf anywhere under ~/dev/ai, and the image models
+    (.safetensors / .gguf) in the image folder, read from their headers
+  - llama-servers / sd-servers running outside llama-swap (Fireside, Nova…) and their units
+What it changes: load / unload a model, cancel a request, download a model file.
 
 Only listens on 127.0.0.1 and checks the Host header. Standard library only.
 """
 
 import argparse
-import configparser
 import json
 import os
 import re
@@ -30,6 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -40,16 +42,47 @@ UID = os.getuid()
 PAGE = os.sysconf("SC_PAGE_SIZE")
 TICKS = os.sysconf("SC_CLK_TCK")
 
-# Folders never walked into while looking for .gguf files.
-SKIP_NAMES = {"node_modules", "__pycache__", ".venv", "venv", "site-packages", ".git", "target"}
+LLM_ROOTS = [HOME / "dev/ai"]                        # .gguf files, anywhere below
+IMAGE_ROOT = HOME / "dev/ai/comfyui/models"          # image models, ComfyUI's folder layout
+LLM_DOWNLOADS = HOME / "dev/ai/llama/models"
+# Image folders: folder name -> kind shown on the page (and where a download of that kind goes)
+IMAGE_KINDS = {"checkpoints": "checkpoint", "diffusion_models": "diffusion", "unet": "diffusion",
+               "text_encoders": "encoder", "clip": "encoder", "vae": "vae", "loras": "lora",
+               "upscale_models": "upscaler"}
+KIND_FOLDER = {"checkpoint": "checkpoints", "diffusion": "diffusion_models", "encoder": "text_encoders",
+               "vae": "vae", "lora": "loras", "upscaler": "upscale_models"}
+IMAGE_EXT = {".safetensors", ".gguf", ".ckpt", ".pt", ".pth"}
 
-# Where the llama-server units can be (the nix ones, mine, and the transient ones Fireside / Nova write).
+# Folders never walked into while looking for model files.
+SKIP_NAMES = {"node_modules", "__pycache__", ".venv", "venv", "site-packages", ".git", "target", "output", "input"}
+
+# Where llama-server units can be (the nix ones, mine, and the transient ones Fireside / Nova write).
 UNIT_DIRS = [
     HOME / ".config/systemd/user",
     Path(f"/run/user/{UID}/systemd/user"),
     Path(f"/run/user/{UID}/systemd/transient"),
     Path("/etc/systemd/user"),
 ]
+SERVERS = {"llama-server", "sd-server"}
+
+
+def read(path, default=None):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return default
+
+
+def num(path):
+    try:
+        return int(read(path))
+    except (TypeError, ValueError):
+        return None
+
+
+def https_only(url):
+    """A link from file metadata, only if it's https:// (no javascript: in an href)."""
+    return url if isinstance(url, str) and url.lower().startswith("https://") else None
 
 
 # ---------------------------------------------------------------------------
@@ -105,8 +138,7 @@ class Reader:
             return s if key.endswith("chat_template") or len(s) < 4096 else s[:4096] + "…"
         if vtype == 9:
             etype, count = self.take("<I"), self.take("<Q")
-            # Arrays (token lists, merges, scores…): only their length matters here,
-            # except small numeric ones (per-layer head counts, sliding window pattern…)
+            # Arrays (token lists, merges…): only their length, except small numeric ones
             if etype in SCALAR:
                 size = struct.calcsize(SCALAR[etype])
                 if count <= 256:
@@ -123,7 +155,7 @@ class Reader:
 
 
 def read_gguf(path):
-    """GGUF metadata + a summary of the tensors (count, parameters, types)."""
+    """GGUF metadata + a summary of the tensors (count, parameters, types, a few names)."""
     with open(path, "rb", buffering=1 << 20) as f:
         r = Reader(f)
         if f.read(4) != b"GGUF":
@@ -134,9 +166,11 @@ def read_gguf(path):
         for _ in range(n_kv):
             key = r.string()
             meta[key] = r.value(r.take("<I"), key)
-        params, types = 0, {}
+        params, types, names = 0, {}, []
         for _ in range(n_tensors):
-            r.string(keep=False)
+            name = r.string(keep=len(names) < 400)
+            if name:
+                names.append(name)
             dims = [r.take("<Q") for _ in range(r.take("<I"))]
             ttype = TENSOR_TYPES.get(r.take("<I"), "?")
             r.take("<Q")
@@ -145,23 +179,8 @@ def read_gguf(path):
                 n *= d
             params += n
             types[ttype] = types.get(ttype, 0) + n
-    return {"version": version, "tensors": n_tensors, "params": params, "tensor_types": types, "meta": meta}
-
-
-def model_name(name, path):
-    """general.name, unless it has nothing to do with the file (some exports say "Raw_Model")."""
-    words = [w for w in re.split(r"[^a-z0-9.]+", (name or "").lower()) if len(w) >= 3]
-    if not words or not any(w in path.name.lower() for w in words):
-        return path.stem
-    return name
-
-
-def proc_name(pid, argv):
-    """argv[0] without the nix wrapper dressing (.kitty-wrapped -> kitty); comm is cut at 15 chars."""
-    # Some programs (Electron) rewrite their argv into one long string: keep its first word
-    base = os.path.basename(argv[0].split(" ")[0]) if argv else ""
-    base = re.sub(r"^\.|-wrapped$", "", base)
-    return base or read(f"/proc/{pid}/comm") or "?"
+    return {"version": version, "tensors": n_tensors, "params": params, "tensor_types": types, "meta": meta,
+            "names": names}
 
 
 def number(v):
@@ -183,132 +202,225 @@ def text(v):
     return v if isinstance(v, str) else None
 
 
-def summarize(path, info):
-    """The fields the page shows, out of the raw metadata."""
+def model_name(name, path):
+    """general.name, unless it has nothing to do with the file (some exports say "Raw_Model")."""
+    words = [w for w in re.split(r"[^a-z0-9.]+", (name or "").lower()) if len(w) >= 3]
+    if not words or not any(w in path.name.lower() for w in words):
+        return path.stem
+    return name
+
+
+def family_from_names(names):
+    """The image model family, guessed from tensor names (safetensors or GGUF)."""
+    joined = "\n".join(names[:400])
+    if "lora_te2_" in joined or "conditioner.embedders.1" in joined:
+        return "SDXL"
+    if "cap_embedder" in joined or "context_refiner" in joined or "noise_refiner" in joined:
+        return "Z-Image"
+    if "distilled_guidance_layer" in joined:
+        return "Chroma"
+    if "double_blocks" in joined or "single_blocks" in joined:
+        return "FLUX"
+    if "input_blocks" in joined or "lora_unet_down_blocks" in joined:
+        return "Stable Diffusion"
+    return None
+
+
+def quant_in_name(name):
+    """The quant written in a file name (newer types than FILE_TYPES knows: Q2_0, TQ…)."""
+    m = re.search(r"(?<![A-Za-z0-9])(I?Q\d+_[0-9A-Z_]*[0-9A-Z]|TQ\d_\d|BF16|F16|F32)(?![A-Za-z0-9])", name, re.I)
+    return m[1].upper() if m else None
+
+
+def summarize_gguf(path, info, kind):
     m = info["meta"]
     arch = text(m.get("general.architecture")) or "?"
     a = lambda k: number(m.get(f"{arch}.{k}"))  # noqa: E731
     ftype = number(m.get("general.file_type"))
     template = text(m.get("tokenizer.chat_template")) or ""
-    kind = "llm"
-    if arch == "clip" or m.get("general.type") == "mmproj" or "mmproj" in path.name.lower():
-        kind = "mmproj"
-    elif "tokenizer.ggml.model" not in m:
-        kind = "other"  # diffusion models, encoders without a tokenizer…
-    heads = a("attention.head_count")
-    kv_heads = a("attention.head_count_kv")
+    if kind == "llm":
+        if arch == "clip" or m.get("general.type") == "mmproj" or "mmproj" in path.name.lower():
+            kind = "mmproj"
+        elif "tokenizer.ggml.model" not in m:
+            kind = "other"  # diffusion models, encoders without a tokenizer outside the image folder
     flat = lambda v: v["array"] if isinstance(v, dict) and "array" in v else v  # noqa: E731
     tokens = number(m.get("tokenizer.ggml.tokens"))
     return {
         "kind": kind,
+        "format": "GGUF",
         "name": model_name(text(m.get("general.name")), path),
         "arch": arch,
-        "basename": m.get("general.basename"),
-        "size_label": m.get("general.size_label"),
-        "finetune": m.get("general.finetune"),
-        "quant": FILE_TYPES.get(ftype, f"type {ftype}") if ftype is not None else None,
+        "family": family_from_names(info["names"]) if kind in ("diffusion", "checkpoint", "lora") else None,
+        "size_label": text(m.get("general.size_label")),
+        "quant": FILE_TYPES.get(ftype) or quant_in_name(path.name) or (f"type {ftype}" if ftype is not None else None),
         "params": info["params"],
         "tensors": info["tensors"],
         "tensor_types": dict(sorted(info["tensor_types"].items(), key=lambda kv: -kv[1])),
-        "gguf_version": info["version"],
         "context_length": a("context_length"),
         "layers": a("block_count"),
         "embedding": a("embedding_length"),
-        "feed_forward": flat(a("feed_forward_length")),
-        "heads": flat(heads),
-        "kv_heads": flat(kv_heads),
-        "key_length": a("attention.key_length"),
-        "sliding_window": a("attention.sliding_window"),
+        "heads": flat(a("attention.head_count")),
+        "kv_heads": flat(a("attention.head_count_kv")),
         "experts": a("expert_count"),
         "experts_used": a("expert_used_count"),
-        "rope_base": a("rope.freq_base"),
-        "rope_scaling": a("rope.scaling.type"),
         "vocab": tokens.get("array_len") if isinstance(tokens, dict) else None,
-        "tokenizer": m.get("tokenizer.ggml.model"),
         "chat_template": template,
-        "tools_in_template": "tool" in template,
-        "thinking_in_template": "think" in template,
-        "license": m.get("general.license"),
-        "author": m.get("general.author") or m.get("general.organization"),
-        "quantized_by": m.get("general.quantized_by"),
-        "base_model": m.get("general.base_model.0.name"),
-        "base_model_repo": https_only(m.get("general.base_model.0.repo_url")),
+        "tools": "tool" in template,
+        "thinking": "think" in template,
+        "license": text(m.get("general.license")),
+        "author": text(m.get("general.author") or m.get("general.organization")),
+        "base_model": text(m.get("general.base_model.0.name")),
         "repo": https_only(m.get("general.repo_url") or m.get("general.source.url")),
         "meta": {k: v for k, v in m.items() if k != "tokenizer.chat_template"},
     }
 
 
-def https_only(url):
-    """A link from the metadata, only if it's https:// (no javascript: in an href)."""
-    return url if isinstance(url, str) and url.lower().startswith("https://") else None
+# ---------------------------------------------------------------------------
+# safetensors header
+# ---------------------------------------------------------------------------
+
+# LoRA training metadata worth showing (kohya ss_*, modelspec.*); the rest stays in "all metadata"
+LORA_KEYS = {"ss_base_model_version": "Trained on", "modelspec.architecture": "Architecture",
+             "ss_network_dim": "Rank", "ss_network_alpha": "Alpha", "ss_output_name": "Output name",
+             "modelspec.title": "Title", "modelspec.author": "Author", "ss_sd_model_name": "Base model file",
+             "ss_num_train_images": "Training images", "ss_epoch": "Epochs", "ss_training_comment": "Comment",
+             "modelspec.trigger_phrase": "Trigger words"}
 
 
-class Models:
-    """The .gguf files under the roots. Parsed once per (size, mtime)."""
+def read_safetensors(path):
+    with open(path, "rb") as f:
+        head = f.read(8)
+        if len(head) < 8:
+            raise ValueError("truncated file")
+        n = struct.unpack("<Q", head)[0]
+        if not 2 <= n <= 200 << 20:
+            raise ValueError("not a safetensors file")
+        header = json.loads(f.read(n))
+    meta = header.pop("__metadata__", None) or {}
+    params, types = 0, {}
+    for t in header.values():
+        if not isinstance(t, dict):
+            continue
+        count = 1
+        for d in t.get("shape") or []:
+            count *= d
+        params += count
+        types[t.get("dtype", "?")] = types.get(t.get("dtype", "?"), 0) + count
+    return {"tensors": len(header), "params": params, "tensor_types": types, "names": sorted(header)[:400],
+            "meta": {str(k): v if isinstance(v, str) else json.dumps(v) for k, v in meta.items()}}
 
-    def __init__(self, roots):
-        self.roots = [Path(r).expanduser() for r in roots]
+
+def summarize_safetensors(path, info, kind):
+    meta = info["meta"]
+    main = max(info["tensor_types"].items(), key=lambda kv: kv[1])[0] if info["tensor_types"] else None
+    details = {label: meta[k][:300] for k, label in LORA_KEYS.items() if meta.get(k)}
+    base = meta.get("ss_base_model_version") or meta.get("modelspec.architecture") or ""
+    family = ("SDXL" if re.search(r"sdxl|stable-diffusion-xl", base, re.I) else
+              "FLUX" if re.search(r"flux", base, re.I) else None) or family_from_names(info["names"])
+    return {
+        "kind": kind,
+        "format": "safetensors",
+        "name": meta.get("modelspec.title") or meta.get("ss_output_name") or path.stem,
+        "family": family,
+        "quant": main,
+        "params": info["params"],
+        "tensors": info["tensors"],
+        "tensor_types": dict(sorted(info["tensor_types"].items(), key=lambda kv: -kv[1])),
+        "details": details,
+        # Training tag counts can be megabytes: cut every value
+        "meta": {k: (v if len(v) < 600 else v[:600] + "…") for k, v in meta.items()},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Model files
+# ---------------------------------------------------------------------------
+
+def image_kind(path):
+    try:
+        rel = path.relative_to(IMAGE_ROOT)
+    except ValueError:
+        return None
+    return IMAGE_KINDS.get(rel.parts[0]) if len(rel.parts) > 1 else None
+
+
+class Files:
+    """Every model file, parsed once per (size, mtime)."""
+
+    def __init__(self):
         self.cache = {}
         self.lock = threading.Lock()
         self.result = None
 
+    def _walk(self, root, match):
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_NAMES and not d.startswith(".")]
+            for name in filenames:
+                if match(name):
+                    yield Path(dirpath) / name
+
     def scan(self):
         with self.lock:
-            files = {}  # real path -> every path it's seen at (symlinks)
-            for root in self.roots:
-                for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-                    dirnames[:] = [d for d in dirnames if d not in SKIP_NAMES and not d.startswith(".")]
-                    for name in filenames:
-                        if name.lower().endswith(".gguf"):
-                            p = Path(dirpath) / name
-                            try:
-                                real = p.resolve(strict=True)
-                            except OSError:
-                                continue
-                            files.setdefault(real, []).append(str(p))
-            models = []
-            for real, seen in sorted(files.items()):
+            found = {}  # real path -> every path it's seen at (symlinks)
+            paths = [p for r in LLM_ROOTS for p in self._walk(r, lambda n: n.lower().endswith(".gguf"))]
+            if IMAGE_ROOT.is_dir():
+                paths += self._walk(IMAGE_ROOT, lambda n: Path(n).suffix.lower() in IMAGE_EXT)
+            for p in paths:
+                try:
+                    real = p.resolve(strict=True)
+                    if real.stat().st_size:
+                        found.setdefault(real, set()).add(str(p))
+                except OSError:
+                    continue
+            files = []
+            for real, seen in sorted(found.items()):
                 st = real.stat()
                 key = (str(real), st.st_size, st.st_mtime)
+                kind = image_kind(real) or ("llm" if real.suffix.lower() == ".gguf" else None)
+                if kind is None:
+                    continue
                 if key not in self.cache:
                     try:
-                        self.cache[key] = summarize(real, read_gguf(real))
+                        if real.suffix.lower() == ".gguf":
+                            self.cache[key] = summarize_gguf(real, read_gguf(real), kind)
+                        elif real.suffix.lower() == ".safetensors":
+                            self.cache[key] = summarize_safetensors(real, read_safetensors(real), kind)
+                        else:
+                            self.cache[key] = {"kind": kind, "format": real.suffix[1:], "name": real.stem}
                     except Exception as e:  # noqa: BLE001
-                        self.cache[key] = {"kind": "broken", "name": real.stem, "error": str(e)}
-                models.append({
-                    **self.cache[key],
-                    "path": str(real),
-                    "file": real.name,
-                    "links": sorted(p for p in seen if p != str(real)),
-                    "size": st.st_size,
-                    "mtime": st.st_mtime,
-                })
-            self.result = {"models": models, "roots": [str(r) for r in self.roots], "scanned": time.time()}
+                        self.cache[key] = {"kind": kind, "broken": str(e), "name": real.stem}
+                files.append({**self.cache[key], "path": str(real), "file": real.name,
+                              "links": sorted(p for p in seen if p != str(real)),
+                              "size": st.st_size, "mtime": st.st_mtime})
+            self.result = {"files": files, "scanned": time.time(),
+                           "roots": {"llm": [str(r) for r in LLM_ROOTS], "image": str(IMAGE_ROOT),
+                                     "llm_downloads": str(LLM_DOWNLOADS)}}
             return self.result
 
 
 # ---------------------------------------------------------------------------
-# Downloads (the "Add model" button)
+# Downloads ("Add model")
 # ---------------------------------------------------------------------------
 
 SHARD = re.compile(r"^(.*-)(\d{5})-of-(\d{5})(\.gguf)$")
 HF_HOSTS = {"huggingface.co", "hf.co"}
 HF_TOKEN = Path(os.environ.get("HF_TOKEN_PATH", "~/.cache/huggingface/token")).expanduser()
+DOWNLOAD_EXT = (".gguf", ".safetensors")
 
 
-def gguf_urls(url):
-    """The files to download for a .gguf link: [(url, file name)]. A Hugging Face page link
-    (/blob/) becomes its download link (/resolve/), and a split model (-00001-of-00003.gguf)
-    brings all its parts. Raises ValueError for anything else."""
+def download_urls(url):
+    """The files to download for a link: [(url, file name)]. A Hugging Face page link (/blob/)
+    becomes its download link (/resolve/), and a split GGUF (-00001-of-00003.gguf) brings all
+    its parts. Raises ValueError for anything else."""
     u = urlparse(url.strip())
     if u.scheme != "https" or not u.netloc:
-        raise ValueError("give an https:// link to a .gguf file")
+        raise ValueError("give an https:// link to a .gguf or .safetensors file")
     path = u.path
     if u.netloc in HF_HOSTS:
         path = path.replace("/blob/", "/resolve/", 1)
     name = urllib.parse.unquote(path.rsplit("/", 1)[-1])
-    if not name.lower().endswith(".gguf") or "/" in name or name.startswith("."):
-        raise ValueError("the link must end with a .gguf file name")
+    if not name.lower().endswith(DOWNLOAD_EXT) or "/" in name or name.startswith("."):
+        raise ValueError("the link must end with a .gguf or .safetensors file name")
     base = f"https://{u.netloc}{path.rsplit('/', 1)[0]}/"
     if m := SHARD.match(name):
         count = int(m[3])
@@ -334,13 +446,16 @@ class SameHostAuth(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(SameHostAuth)
 
 
-class Downloads:
-    """Downloads into one folder, each in a thread. A file is written as <name>.part (a link
-    given again resumes it) and renamed when complete, then the models are rescanned."""
+def download_folder(kind):
+    return LLM_DOWNLOADS if kind == "llm" else IMAGE_ROOT / KIND_FOLDER[kind]
 
-    def __init__(self, folder, models):
-        self.folder = Path(folder).expanduser()
-        self.models = models
+
+class Downloads:
+    """Each download in a thread. A file is written as <name>.part (the same link given again
+    resumes it) and renamed when complete, then the files are rescanned."""
+
+    def __init__(self, files):
+        self.files = files
         self.items = {}  # id -> state, shown on the page
         self.lock = threading.Lock()
         self.next_id = 1
@@ -349,24 +464,28 @@ class Downloads:
         with self.lock:
             return [{k: v for k, v in d.items() if not k.startswith("_")} for d in self.items.values()]
 
-    def add(self, url):
-        files = gguf_urls(url)
-        self.folder.mkdir(parents=True, exist_ok=True)
+    def add(self, url, kind):
+        if kind != "llm" and kind not in KIND_FOLDER:
+            raise ValueError("unknown kind of model")
+        files = download_urls(url)
+        if kind != "llm" and len(files) > 1:
+            raise ValueError("split files are only for GGUF language models")
+        folder = download_folder(kind)
+        folder.mkdir(parents=True, exist_ok=True)
         with self.lock:
             busy = {d["file"] for d in self.items.values() if d["state"] in ("waiting", "downloading")}
-            todo = [(u, n) for u, n in files if n not in busy and not (self.folder / n).exists()]
+            todo = [(u, n) for u, n in files if n not in busy and not (folder / n).exists()]
             if not todo:
-                raise ValueError("already there" if all((self.folder / n).exists() for _, n in files) else "already downloading")
-            # A stopped or failed try of these files is replaced by this one
+                raise ValueError("already there" if all((folder / n).exists() for _, n in files) else "already downloading")
             names = {n for _, n in todo}
             for old in [i for i, d in self.items.items() if names & set(d["files"])]:
-                del self.items[old]
-            d = {"id": self.next_id, "url": url, "file": todo[0][1], "files": [n for _, n in todo],
-                 "folder": str(self.folder), "state": "waiting", "done": 0, "total": None,
-                 "speed": 0, "error": None, "started": time.time(), "_cancel": threading.Event()}
+                del self.items[old]  # a stopped or failed try of these files is replaced
+            d = {"id": self.next_id, "url": url, "file": todo[0][1], "files": [n for _, n in todo], "kind": kind,
+                 "folder": str(folder), "state": "waiting", "done": 0, "total": None, "speed": 0, "error": None,
+                 "started": time.time(), "_cancel": threading.Event()}
             self.items[self.next_id] = d
             self.next_id += 1
-        threading.Thread(target=self._run, args=(d, todo), daemon=True).start()
+        threading.Thread(target=self._run, args=(d, folder, todo), daemon=True).start()
         return d["id"]
 
     def cancel(self, id_):
@@ -380,26 +499,27 @@ class Downloads:
                 del self.items[id_]  # a finished one: just clears it from the list
             return True
 
-    def _run(self, d, todo):
+    def _run(self, d, folder, todo):
         try:
             sizes = [self._size(u) for u, _ in todo]
             d["total"] = sum(sizes) if None not in sizes else None
-            free = shutil.disk_usage(self.folder).free
-            if d["total"] and d["total"] - self._partial(todo) > free - (1 << 30):
+            free = shutil.disk_usage(folder).free
+            partial = sum((folder / (n + ".part")).stat().st_size for _, n in todo if (folder / (n + ".part")).exists())
+            if d["total"] and d["total"] - partial > free - (1 << 30):
                 raise OSError(f"not enough disk space ({free >> 30} GiB free)")
             d["state"] = "downloading"
             done_before = 0
-            for (url, name), size in zip(todo, sizes):
+            for url, name in todo:
                 d["file"] = name
-                self._fetch(d, url, name, done_before)
-                done_before += (self.folder / name).stat().st_size
+                self._fetch(d, folder, url, name, done_before)
+                done_before += (folder / name).stat().st_size
             d["state"] = "done"
         except Exception as e:  # noqa: BLE001
             d["state"] = "cancelled" if d["_cancel"].is_set() else "failed"
             if not d["_cancel"].is_set():
                 d["error"] = str(e)
         d["speed"] = 0
-        self.models.scan()
+        self.files.scan()
 
     def _request(self, url, **headers):
         if urlparse(url).netloc in HF_HOSTS:
@@ -408,7 +528,7 @@ class Downloads:
                     headers["Authorization"] = f"Bearer {token}"  # gated models
             except OSError:
                 pass
-        return urllib.request.Request(url, headers={"User-Agent": "llama-monitor", **headers})
+        return urllib.request.Request(url, headers={"User-Agent": "models-monitor", **headers})
 
     def _size(self, url):
         req = self._request(url)
@@ -418,14 +538,11 @@ class Downloads:
                 n = res.headers.get("Content-Length")
                 return int(n) if n else None
         except urllib.error.HTTPError as e:
-            raise OSError({401: "this model needs a Hugging Face login (gated)",
-                           403: "access refused (gated model?)", 404: "no file at this link"}.get(e.code, f"HTTP {e.code}")) from None
+            raise OSError({401: "this model needs a Hugging Face login (gated)", 403: "access refused (gated model?)",
+                           404: "no file at this link"}.get(e.code, f"HTTP {e.code}")) from None
 
-    def _partial(self, todo):
-        return sum((self.folder / (n + ".part")).stat().st_size for _, n in todo if (self.folder / (n + ".part")).exists())
-
-    def _fetch(self, d, url, name, done_before):
-        part = self.folder / (name + ".part")
+    def _fetch(self, d, folder, url, name, done_before):
+        part = folder / (name + ".part")
         have = part.stat().st_size if part.exists() else 0
         req = self._request(url, **({"Range": f"bytes={have}-"} if have else {}))
         with OPENER.open(req, timeout=30) as res:
@@ -443,30 +560,203 @@ class Downloads:
                     if now - last_t >= 1:
                         d["speed"] = (d["done"] - last_n) / (now - last_t)
                         last_t, last_n = now, d["done"]
-        if open(part, "rb").read(4) != b"GGUF":
+        if not _valid_part(part, name):
             part.unlink()
-            raise OSError(f"{name} isn't a GGUF file (an error page?)")
-        os.replace(part, self.folder / name)
+            raise OSError(f"{name} isn't a model file (an error page?)")
+        os.replace(part, folder / name)
+
+
+def _valid_part(part, name):
+    """The download is a GGUF / safetensors file, not an error page."""
+    with open(part, "rb") as f:
+        head = f.read(9)
+    if name.lower().endswith(".gguf"):
+        return head[:4] == b"GGUF"
+    return len(head) == 9 and 2 <= struct.unpack("<Q", head[:8])[0] <= 200 << 20 and head[8:9] == b"{"
 
 
 # ---------------------------------------------------------------------------
-# GPU
+# llama-swap
 # ---------------------------------------------------------------------------
 
-def read(path, default=None):
+KEY_FILE = Path(os.environ.get("LLAMA_API_KEY_FILE", "~/dev/ai/llama-funnel/api-key")).expanduser()
+
+
+def api_key():
     try:
-        return Path(path).read_text().strip()
+        return KEY_FILE.read_text().strip() or None
     except OSError:
-        return default
-
-
-def num(path):
-    v = read(path)
-    try:
-        return int(v)
-    except (TypeError, ValueError):
         return None
 
+
+def parse_time(s):
+    """RFC 3339 (llama-swap's timestamps, with or without nanoseconds) -> epoch seconds."""
+    if not s:
+        return None
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s).replace("Z", "+00:00")
+    try:
+        return datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return None
+
+
+def read_swap_config(path):
+    """{model id: {"cmd": ..., "ttl": ...}} and the global TTL, out of the YAML Nix writes
+    (models at two spaces of indent, their keys at four; no YAML library in the standard library)."""
+    models, ttl, current, in_models = {}, 0, None, False
+    try:
+        lines = Path(path).read_text().splitlines()
+    except OSError:
+        return {}, 0
+    for line in lines:
+        if m := re.match(r"^globalTTL:\s*(\d+)", line):
+            ttl = int(m[1])
+        if re.match(r"^\S", line):
+            in_models = line.startswith("models:")
+            current = None
+            continue
+        if not in_models:
+            continue
+        if m := re.match(r"^  ([^\s:][^:]*):\s*$", line):
+            current = m[1].strip("'\"")
+            models[current] = {}
+        elif current and (m := re.match(r"^    (\w+):\s*(.*)$", line)):
+            val = m[2].strip()
+            models[current][m[1]] = val.strip("'\"") if val else ""
+    return models, ttl
+
+
+class Swap:
+    """llama-swap's state, kept up to date from its event stream (/api/events)."""
+
+    def __init__(self, base):
+        self.base = base.rstrip("/")
+        self.lock = threading.Lock()
+        self.connected = False
+        self.error = None
+        self.status = {}    # model id -> modelStatus entry
+        self.inflight = {}  # request id -> entry
+        self.listed = ([], 0.0)  # (/v1/models data, time)
+        self.act = ([], 0.0)
+        threading.Thread(target=self._events, daemon=True).start()
+
+    def _headers(self):
+        headers = {"User-Agent": "models-monitor"}
+        if key := api_key():
+            headers["Authorization"] = f"Bearer {key}"
+        return headers
+
+    def request(self, path, body=None, timeout=10, raw=False):
+        headers = self._headers()
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.base + path, data=data, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            out = res.read()
+        return out if raw else json.loads(out or b"null")
+
+    def _events(self):
+        while True:
+            try:
+                req = urllib.request.Request(self.base + "/api/events",
+                                             headers={**self._headers(), "Accept": "text/event-stream"})
+                with urllib.request.urlopen(req, timeout=90) as res:
+                    with self.lock:
+                        self.connected, self.error = True, None
+                    for raw in res:
+                        line = raw.decode("utf-8", "replace").strip()
+                        if line.startswith("data:"):
+                            self._on(json.loads(line[5:]))
+            except Exception as e:  # noqa: BLE001  (idle for 90 s counts too: reconnect)
+                with self.lock:
+                    self.connected = False
+                    self.error = str(getattr(e, "reason", e))
+            time.sleep(3)
+
+    def _on(self, env):
+        try:
+            data = json.loads(env.get("data") or "null")
+        except ValueError:
+            return
+        with self.lock:
+            if env.get("type") == "modelStatus" and isinstance(data, list):
+                self.status = {m["id"]: m for m in data if isinstance(m, dict) and "id" in m}
+            elif env.get("type") == "inflight" and isinstance(data, dict):
+                op = data.get("operation")
+                if op == "snapshot":
+                    self.inflight = {str(r["id"]): r for r in data.get("requests") or []}
+                elif op == "upsert" and isinstance(data.get("request"), dict):
+                    self.inflight[str(data["request"]["id"])] = data["request"]
+                elif op == "remove":
+                    self.inflight.pop(str(data.get("id")), None)
+            elif env.get("type") == "activity":
+                self.act = (self.act[0], 0.0)  # a request finished: read the activity again
+
+    def models(self):
+        """/v1/models (names, kinds), kept 30 s."""
+        data, at = self.listed
+        if time.monotonic() - at > 30 or not data:
+            try:
+                data = self.request("/v1/models").get("data", [])
+                self.listed = (data, time.monotonic())
+            except Exception:  # noqa: BLE001
+                pass
+        return data
+
+    def snapshot(self):
+        with self.lock:
+            return {"connected": self.connected, "error": self.error, "status": dict(self.status),
+                    "inflight": list(self.inflight.values())}
+
+    def activity(self, limit=40):
+        """The last requests, read again only when one finished (or after 30 s)."""
+        data, at = self.act
+        if time.monotonic() - at > 30:
+            try:
+                data = self.request("/api/metrics/activity", timeout=5).get("data", [])
+                data.sort(key=lambda a: a.get("id", 0), reverse=True)
+                data = data[:limit]
+                self.act = (data, time.monotonic())
+            except Exception:  # noqa: BLE001
+                pass
+        return data
+
+    def log(self, model, seconds=1.0):
+        """The model's recent log: its stream's history, read for a moment."""
+        req = urllib.request.Request(f"{self.base}/logs/stream/{urllib.parse.quote(model, safe='')}",
+                                     headers=self._headers())
+        out, end = b"", time.monotonic() + seconds
+        try:
+            with urllib.request.urlopen(req, timeout=seconds) as res:
+                while time.monotonic() < end and len(out) < 1 << 20:
+                    chunk = res.read1(65536)
+                    if not chunk:
+                        break
+                    out += chunk
+        except (TimeoutError, OSError):
+            pass
+        return out.decode("utf-8", "replace")[-60000:]
+
+
+# Which app sent a request, from its User-Agent
+CLIENTS = [(r"^imagegen", "imagegen"), (r"opencode|ai-sdk", "opencode"), (r"^fireside", "Fireside"),
+           (r"^models-monitor", "Models monitor"), (r"^curl", "curl"), (r"Python-urllib", "a Python script"),
+           (r"Mozilla", "a browser")]
+
+
+def client_name(headers, ip):
+    ua = (headers or {}).get("User-Agent", "")
+    for pat, name in CLIENTS:
+        if re.search(pat, ua, re.I):
+            return name
+    return ua.split("/")[0][:40] or ip or "?"
+
+
+# ---------------------------------------------------------------------------
+# GPU and processes
+# ---------------------------------------------------------------------------
 
 def gpus():
     out = []
@@ -474,17 +764,10 @@ def gpus():
         dev = card / "device"
         if "-" in card.name or not (dev / "mem_info_vram_total").exists():
             continue
-        g = {
-            "card": card.name,
-            "pdev": os.path.basename(os.path.realpath(dev)),
-            "vram_total": num(dev / "mem_info_vram_total"),
-            "vram_used": num(dev / "mem_info_vram_used"),
-            "gtt_total": num(dev / "mem_info_gtt_total"),
-            "gtt_used": num(dev / "mem_info_gtt_used"),
-            "busy": num(dev / "gpu_busy_percent"),
-            "mem_busy": num(dev / "mem_busy_percent"),
-            "name": read(dev / "product_name"),
-        }
+        g = {"card": card.name, "pdev": os.path.basename(os.path.realpath(dev)),
+             "vram_total": num(dev / "mem_info_vram_total"), "vram_used": num(dev / "mem_info_vram_used"),
+             "gtt_total": num(dev / "mem_info_gtt_total"), "gtt_used": num(dev / "mem_info_gtt_used"),
+             "busy": num(dev / "gpu_busy_percent"), "name": read(dev / "product_name")}
         for hw in (dev / "hwmon").glob("hwmon*"):
             for t in hw.glob("temp*_input"):
                 label = read(str(t).replace("_input", "_label")) or t.name
@@ -493,11 +776,6 @@ def gpus():
             if power is not None:
                 g["power"] = power / 1e6
                 g["power_cap"] = (num(hw / "power1_cap") or 0) / 1e6 or None
-            if num(hw / "fan1_input") is not None:
-                g["fan_rpm"] = num(hw / "fan1_input")
-            for f in hw.glob("freq*_input"):
-                label = read(str(f).replace("_input", "_label")) or f.name
-                g.setdefault("clocks", {})[label] = num(f) / 1e6 if num(f) is not None else None
         out.append(g)
     return out
 
@@ -516,10 +794,6 @@ def lspci_names():
     return names
 
 
-# ---------------------------------------------------------------------------
-# Processes
-# ---------------------------------------------------------------------------
-
 def proc_stat(pid):
     raw = read(f"/proc/{pid}/stat")
     if not raw:
@@ -536,9 +810,15 @@ def cmdline(pid):
         return []
 
 
+def proc_name(pid, argv):
+    """argv[0] without the nix wrapper dressing (.kitty-wrapped -> kitty)."""
+    base = os.path.basename(argv[0].split(" ")[0]) if argv else ""
+    base = re.sub(r"^\.|-wrapped$", "", base)
+    return base or read(f"/proc/{pid}/comm") or "?"
+
+
 def unit_of(pid):
-    cg = read(f"/proc/{pid}/cgroup") or ""
-    last = cg.split("/")[-1]
+    last = (read(f"/proc/{pid}/cgroup") or "").split("/")[-1]
     return last if last.endswith((".service", ".scope")) else None
 
 
@@ -578,7 +858,7 @@ def gpu_clients():
 
 
 def listening_ports(pids):
-    """pid -> [ports it listens on] (TCP), from /proc/net/tcp* and the pids' socket fds."""
+    """pid -> [ports it listens on] (TCP)."""
     inodes = {}
     for f in ("/proc/net/tcp", "/proc/net/tcp6"):
         for line in (read(f) or "").splitlines()[1:]:
@@ -600,117 +880,27 @@ def listening_ports(pids):
     return {pid: sorted(p) for pid, p in out.items()}
 
 
-def parse_args(argv):
-    """llama-server's argv -> {option: value} (flags get True). Short options are renamed."""
-    short = {"-m": "--model", "-c": "--ctx-size", "-a": "--alias", "-ngl": "--n-gpu-layers",
-             "-fa": "--flash-attn", "-np": "--parallel", "-t": "--threads", "-b": "--batch-size",
-             "-ub": "--ubatch-size", "-ctk": "--cache-type-k", "-ctv": "--cache-type-v",
-             "-ot": "--override-tensor", "-ncmoe": "--n-cpu-moe", "-mm": "--mmproj"}
-    opts, i = {}, 1
-    while i < len(argv):
-        a = argv[i]
-        if a.startswith("-"):
-            name = short.get(a, a)
-            if "=" in name:
-                name, val = name.split("=", 1)
-                opts[name.lstrip("-")] = val
-            elif i + 1 < len(argv) and not (argv[i + 1].startswith("-") and not argv[i + 1].lstrip("-").replace(".", "").isdigit()):
-                opts[name.lstrip("-")] = argv[i + 1]
-                i += 1
-            else:
-                opts[name.lstrip("-")] = True
-        i += 1
-    return opts
+def arg_value(argv, *names):
+    for i, a in enumerate(argv):
+        for n in names:
+            if a == n and i + 1 < len(argv):
+                return argv[i + 1]
+            if a.startswith(n + "="):
+                return a.split("=", 1)[1]
+    return None
 
 
-# The router's API key (~/dev/ai/llama-funnel/key.sh, for its public Funnel): without it, a
-# router with --api-key-file refuses /models/load and /models/unload. Read on every call, so a
-# new key works at once. Servers without a key ignore the header.
-API_KEY_FILE = Path(os.environ.get("LLAMA_API_KEY_FILE", "~/dev/ai/llama-funnel/api-key")).expanduser()
+MODEL_FLAGS = {"-m", "--model", "--mmproj", "-mm", "--diffusion-model", "--llm", "--vae", "--t5xxl", "--clip_l",
+               "--clip_g", "--taesd", "--upscale-model", "--control-net"}
 
 
-def api_key():
-    try:
-        return API_KEY_FILE.read_text().strip() or None
-    except OSError:
-        return None
+def model_paths(argv):
+    """The files a llama-server / sd-server command line loads."""
+    return [argv[i + 1] for i, a in enumerate(argv[:-1]) if a in MODEL_FLAGS]
 
 
-def http_json(port, path, timeout=1.5, body=None):
-    headers = {"Content-Type": "application/json"} if body is not None else {}
-    if key := api_key():
-        headers["Authorization"] = f"Bearer {key}"
-    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
-                                 data=json.dumps(body).encode() if body is not None else None,
-                                 headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as res:
-        return json.loads(res.read() or b"null")
-
-
-def ask(port, path):
-    try:
-        return http_json(port, path), None
-    except urllib.error.HTTPError as e:
-        try:
-            msg = json.loads(e.read()).get("error", {}).get("message")
-        except Exception:  # noqa: BLE001
-            msg = None
-        return None, msg or f"HTTP {e.code}"
-    except Exception as e:  # noqa: BLE001
-        return None, str(getattr(e, "reason", e))
-
-
-def read_preset(path):
-    """The router's --models-preset INI: {section: {key: value}}."""
-    cp = configparser.ConfigParser(interpolation=None, strict=False)
-    try:
-        cp.read_string("[__top__]\n" + Path(path).read_text())
-    except (OSError, configparser.Error):
-        return None
-    return {s: dict(cp[s]) for s in cp.sections() if s != "__top__" or cp[s]}
-
-
-def set_preset_key(path, section, key, value):
-    """Sets `key = value` in [section] of a preset INI (value None removes it), keeping every
-    other line as it is. A preset in the Nix store is read-only: this raises OSError."""
-    path = Path(path)
-    if str(path.resolve()).startswith("/nix/store/"):
-        raise OSError(30, "read-only (in the Nix store)")
-    lines = path.read_text().splitlines()
-    header = f"[{section}]"
-    start = next((i for i, l in enumerate(lines) if l.strip() == header), None)
-    if start is None:
-        lines[:0] = [header, ""]
-        start = 0
-    end = next((i for i in range(start + 1, len(lines)) if lines[i].strip().startswith("[")), len(lines))
-    lines[start + 1:end] = [l for l in lines[start + 1:end] if l.split("=", 1)[0].strip() != key]
-    if value is not None:
-        lines.insert(start + 1, f"{key} = {value}")
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text("\n".join(lines) + "\n")
-    os.replace(tmp, path)
-
-
-def reload_models(port, names, timeout=30):
-    """Loads these router models again once the router has stopped them (after a preset change)."""
-    deadline = time.time() + timeout
-    names = set(names)
-    while names and time.time() < deadline:
-        try:
-            status = {m["id"]: (m.get("status") or {}).get("value") for m in http_json(port, "/models")["data"]}
-        except Exception:  # noqa: BLE001
-            status = {}
-        for name in [n for n in names if status.get(n) == "unloaded"]:
-            names.discard(name)
-            try:
-                http_json(port, "/models/load", timeout=10, body={"model": name})
-            except Exception:  # noqa: BLE001
-                pass
-        time.sleep(0.5)
-
-
-def llama_units():
-    """Every unit file whose ExecStart runs llama-server (running or not)."""
+def server_units():
+    """Every unit file whose ExecStart runs llama-server or sd-server (running or not)."""
     found = {}
     for d in UNIT_DIRS:
         try:
@@ -718,43 +908,45 @@ def llama_units():
         except OSError:
             continue
         for e in entries:
-            if not e.name.endswith(".service") or e.name in found:
+            if not e.name.endswith(".service") or e.name in found or e.name.startswith("llama-swap"):
                 continue
-            text = read(e.path) or ""
-            for line in text.splitlines():
-                if line.startswith("ExecStart=") and "llama-server" in line:
-                    argv = shlex.split(line.split("=", 1)[1].lstrip("@-:+!"))
-                    desc = next((l.split("=", 1)[1] for l in text.splitlines() if l.startswith("Description=")), "")
-                    found[e.name] = {"unit": e.name, "description": desc, "argv": argv, "file": e.path}
+            content = read(e.path) or ""
+            for line in content.splitlines():
+                if line.startswith("ExecStart=") and any(s in line for s in SERVERS):
+                    try:
+                        argv = shlex.split(line.split("=", 1)[1].lstrip("@-:+!"))
+                    except ValueError:
+                        argv = line.split("=", 1)[1].split()
+                    desc = next((l.split("=", 1)[1] for l in content.splitlines() if l.startswith("Description=")), "")
+                    found[e.name] = {"unit": e.name, "description": desc, "argv": argv, "files": model_paths(argv)}
                     break
     if found:
         try:
-            res = subprocess.run(["systemctl", "--user", "show", "-p", "Id,ActiveState,SubState,MainPID",
-                                  *found], capture_output=True, text=True, timeout=5)
+            res = subprocess.run(["systemctl", "--user", "show", "-p", "Id,ActiveState,SubState", *found],
+                                 capture_output=True, text=True, timeout=5)
             for block in res.stdout.strip().split("\n\n"):
                 props = dict(l.split("=", 1) for l in block.splitlines() if "=" in l)
                 if props.get("Id") in found:
                     found[props["Id"]].update(state=props.get("ActiveState"), sub=props.get("SubState"))
         except (OSError, subprocess.SubprocessError):
             pass
-    return found
+    return sorted(found.values(), key=lambda u: u["unit"])
 
 
 class Live:
-    """Processes, servers and GPU, sampled on each request (CPU % from the previous sample)."""
+    """GPU, processes and llama-swap, sampled at most once a second (shared by every viewer)."""
 
-    def __init__(self):
+    def __init__(self, swap):
+        self.swap = swap
         self.prev = {}  # pid -> (cpu_ticks, time)
         self.lock = threading.Lock()
         self.sample_lock = threading.Lock()
         self.names = lspci_names()
         self.boot = time.time() - float(read("/proc/uptime", "0").split()[0])
-        self.pool = ThreadPoolExecutor(8)
-        self.last = (0.0, None)  # (monotonic time, sample): shared by every request for 1 s
+        self.pool = ThreadPoolExecutor(4)
+        self.last = (0.0, None)
 
     def sample(self):
-        """The latest sample, at most 1 s old: polling it can't make the server scan /proc
-        and ask every llama-server more than once a second."""
         with self.lock:
             if self.last[1] is not None and time.monotonic() - self.last[0] < 1:
                 return self.last[1]
@@ -771,125 +963,149 @@ class Live:
             return None
         return round(100 * (ticks - prev[0]) / TICKS / (now - prev[1]), 1)
 
-    def server_api(self, s):
-        port = s["port"]
-        if not port:
+    def outside_api(self, s):
+        """A llama-server outside llama-swap: its /props (context, model, sleeping)."""
+        if s["name"] != "llama-server" or not s["port"]:
             return s
-        health, err = ask(port, "/health")
-        s["health"] = (health or {}).get("status") if health else None
-        s["api_error"] = err
-        props, perr = ask(port, "/props")
-        if props:
-            s["role"] = props.get("role") or "server"
-            s["props"] = {
-                "n_ctx": (props.get("default_generation_settings") or {}).get("n_ctx"),
-                "total_slots": props.get("total_slots"),
-                "model_alias": props.get("model_alias"),
-                "model_path": props.get("model_path"),
-                "model_ftype": props.get("model_ftype"),
-                "build": props.get("build_info"),
-                "is_sleeping": props.get("is_sleeping"),
-                "modalities": props.get("modalities"),
-                "template_caps": props.get("chat_template_caps"),
-                "max_instances": props.get("max_instances"),
-                "autoload": props.get("models_autoload"),
-            }
-            sampling = ((props.get("default_generation_settings") or {}).get("params") or {})
-            s["sampling"] = {k: sampling.get(k) for k in ("temperature", "top_k", "top_p", "min_p", "repeat_penalty",
-                                                          "presence_penalty", "dry_multiplier", "xtc_probability")
-                             if k in sampling}
-        elif not err:
-            s["api_error"] = perr
-        if s.get("role") == "router":
-            models, merr = ask(port, "/v1/models")
-            s["router_models"] = [{
-                "id": m.get("id"),
-                "status": (m.get("status") or {}).get("value"),
-                "failed": (m.get("status") or {}).get("failed"),
-                "args": (m.get("status") or {}).get("args"),
-            } for m in (models or {}).get("data", [])]
-            if merr:
-                s["api_error"] = merr
-        elif props and not props.get("is_sleeping") and str(s["args"].get("sleep-idle-seconds", "-1")) in ("-1", "0"):
-            # /slots goes through the server's task queue, which counts as activity: it would keep
-            # a server with --sleep-idle-seconds awake forever. Only asked when it can't sleep.
-            slots, _ = ask(port, "/slots")
-            if isinstance(slots, list):
-                s["slots"] = [{
-                    "id": sl.get("id"),
-                    "busy": sl.get("is_processing"),
-                    "n_ctx": sl.get("n_ctx"),
-                    "prompt_tokens": sl.get("n_prompt_tokens"),
-                    "decoded": (sl.get("next_token") or [{}])[0].get("n_decoded")
-                    if isinstance(sl.get("next_token"), list) else (sl.get("next_token") or {}).get("n_decoded"),
-                } for sl in slots]
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{s['port']}/props")
+            if key := api_key():
+                req.add_header("Authorization", f"Bearer {key}")
+            with urllib.request.urlopen(req, timeout=1.5) as res:
+                props = json.loads(res.read())
+            s["props"] = {"n_ctx": (props.get("default_generation_settings") or {}).get("n_ctx"),
+                          "slots": props.get("total_slots"), "sleeping": props.get("is_sleeping")}
+        except Exception as e:  # noqa: BLE001
+            s["api_error"] = str(getattr(e, "reason", e))
         return s
 
     def _sample(self):
         with self.sample_lock:
+            now = time.time()
             gpu = gpus()
             for g in gpu:
                 g["name"] = g.get("name") or self.names.get(g["pdev"])
             clients = gpu_clients()
-            now = time.time()
 
-            servers = []
+            # llama-swap itself, and every llama-server / sd-server (its children or not)
+            swap_pid, swap_argv, procs = None, [], []
             for entry in os.scandir("/proc"):
                 if not entry.name.isdigit():
                     continue
                 argv = cmdline(entry.name)
-                if not argv or os.path.basename(argv[0]) != "llama-server":
-                    continue
-                pid = int(entry.name)
-                st = proc_stat(pid)
-                if not st:
-                    continue
-                servers.append({
-                    "pid": pid, "ppid": st["ppid"], "argv": argv, "args": parse_args(argv),
-                    "unit": unit_of(pid), "rss": st["rss"],
-                    "cpu": self.cpu_percent(pid, st["cpu_ticks"]),
-                    "started": self.boot + st["start_ticks"] / TICKS,
-                    "vram": clients.get(pid, {}).get("vram", 0), "gtt": clients.get(pid, {}).get("gtt", 0),
-                })
-            ports = listening_ports([s["pid"] for s in servers])
-            pids = {s["pid"] for s in servers}
-            for s in servers:
-                s["ports"] = ports.get(s["pid"], [])
-                s["port"] = s["ports"][0] if s["ports"] else None
-                s["parent"] = s["ppid"] if s["ppid"] in pids else None
-                preset = s["args"].get("models-preset")
-                if isinstance(preset, str):
-                    s["preset"] = read_preset(preset)
-            servers = list(self.pool.map(self.server_api, servers))
+                name = os.path.basename(argv[0]) if argv else ""
+                if name == "llama-swap":
+                    swap_pid, swap_argv = int(entry.name), argv
+                elif name in SERVERS:
+                    st = proc_stat(entry.name)
+                    if st:
+                        pid = int(entry.name)
+                        procs.append({"pid": pid, "ppid": st["ppid"], "name": name, "argv": argv,
+                                      "unit": unit_of(pid), "rss": st["rss"],
+                                      "cpu": self.cpu_percent(pid, st["cpu_ticks"]),
+                                      "started": self.boot + st["start_ticks"] / TICKS,
+                                      "vram": clients.get(pid, {}).get("vram", 0),
+                                      "gtt": clients.get(pid, {}).get("gtt", 0),
+                                      "files": model_paths(argv)})
+            ports = listening_ports([p["pid"] for p in procs])
+            for p in procs:
+                p["port"] = (ports.get(p["pid"]) or [None])[0]
             for pid in list(self.prev):
                 if not Path(f"/proc/{pid}").exists():
                     del self.prev[pid]
 
-            # Every GPU user, biggest first (llama-servers marked)
+            # llama-swap's models, with the process running each one
+            config, ttl = {}, 0
+            cfg_path = arg_value(swap_argv, "--config", "-config") if swap_pid else None
+            if cfg_path:
+                config, ttl = read_swap_config(cfg_path)
+            snap = self.swap.snapshot()
+            listed = {m["id"]: m for m in self.swap.models()}
+            activity = self.swap.activity()
+            last_use = {}
+            for a in activity:
+                t = parse_time(a.get("timestamp"))
+                if t and t > last_use.get(a.get("model"), 0):
+                    last_use[a["model"]] = t
+            busy = {r.get("model") for r in snap["inflight"]}
+            children = [p for p in procs if p["ppid"] == swap_pid]
+            models = []
+            for mid in sorted(set(listed) | set(snap["status"]) | set(config)):
+                st, ls, cf = snap["status"].get(mid, {}), listed.get(mid, {}), config.get(mid, {})
+                state = st.get("state") or (ls.get("status") or {}).get("value") or "stopped"
+                cmd = cf.get("cmd", "")
+                try:
+                    argv = shlex.split(cmd)
+                except ValueError:
+                    argv = cmd.split()
+                files = model_paths(argv)
+                proc = None
+                if state != "stopped":
+                    # ${PORT} is only known once running: find the process by the files it loads
+                    proc = next((p for p in children if files and p["files"] == files), None)
+                    if proc:
+                        proc["swap_model"] = mid
+                ttl_cf = str(cf.get("ttl", ""))
+                model_ttl = int(ttl_cf) if ttl_cf.isdigit() else ttl
+                ready = parse_time(st.get("readySince"))
+                idle_since = max(filter(None, [ready, last_use.get(mid)]), default=None)
+                kind = ((ls.get("meta") or {}).get("llamaswap") or {}).get("kind") or (
+                    "image" if "sd-server" in cmd else "text")
+                models.append({
+                    "id": mid, "name": st.get("name") or ls.get("name") or mid, "kind": kind, "state": state,
+                    "ready_since": ready, "in_use": mid in busy, "ttl": model_ttl, "last_use": last_use.get(mid),
+                    "unload_at": idle_since + model_ttl if (state == "ready" and model_ttl and idle_since
+                                                            and mid not in busy) else None,
+                    "argv": argv, "files": files,
+                    "process": {k: proc[k] for k in ("pid", "port", "rss", "cpu", "vram", "gtt", "started")} if proc else None,
+                })
+
+            states = {m["id"]: m["state"] for m in models}
+            inflight = []
+            for r in sorted(snap["inflight"], key=lambda r: r.get("timestamp", "")):
+                started = parse_time(r.get("timestamp"))
+                inflight.append({
+                    "id": str(r.get("id")), "model": r.get("model"), "path": r.get("req_path"),
+                    "client": client_name(r.get("req_headers"), r.get("remote_ip")), "ip": r.get("remote_ip"),
+                    "started": started, "elapsed": now - started if started else None,
+                    "phase": ("answering" if r.get("resp_headers") else
+                              "running" if states.get(r.get("model")) == "ready" else "waiting"),
+                })
+
+            outside = list(self.pool.map(self.outside_api, [p for p in procs if p["ppid"] != swap_pid]))
+            by_pid = {p["pid"]: p for p in procs}
             gpu_procs = []
             for pid, c in sorted(clients.items(), key=lambda kv: -kv[1]["vram"]):
-                if c["vram"] < 1 << 20 and pid not in pids:
+                if c["vram"] < 1 << 20 and pid not in by_pid:
                     continue
                 argv = cmdline(pid)
-                gpu_procs.append({"pid": pid, "name": proc_name(pid, argv), "cmd": " ".join(argv)[:200], "vram": c["vram"],
-                                  "gtt": c["gtt"], "pdev": c["pdev"], "llama": pid in pids, "unit": unit_of(pid)})
+                p = by_pid.get(pid)
+                gpu_procs.append({"pid": pid, "name": proc_name(pid, argv), "cmd": " ".join(argv)[:300],
+                                  "vram": c["vram"], "gtt": c["gtt"], "unit": unit_of(pid),
+                                  "role": "swap" if p and p.get("swap_model") else "outside" if p else "other",
+                                  "model": p.get("swap_model") if p else None})
 
             mem = {}
             for line in (read("/proc/meminfo") or "").splitlines():
                 k, _, v = line.partition(":")
                 mem[k] = int(v.split()[0]) * 1024
-            units = llama_units()
             return {
                 "time": now,
                 "home": str(HOME),
                 "gpus": gpu,
                 "gpu_procs": gpu_procs,
-                "servers": servers,
-                "units": sorted(units.values(), key=lambda u: u["unit"]),
-                "ram": {"total": mem.get("MemTotal"), "available": mem.get("MemAvailable"),
-                        "swap_total": mem.get("SwapTotal"), "swap_free": mem.get("SwapFree")},
-                "load": (read("/proc/loadavg") or "").split()[:3],
-                "cpus": os.cpu_count(),
+                "ram": {"total": mem.get("MemTotal"), "available": mem.get("MemAvailable")},
+                "swap": {"running": bool(swap_pid), "connected": snap["connected"], "error": snap["error"],
+                         "url": self.swap.base, "ttl": ttl, "models": models, "inflight": inflight,
+                         "activity": [{
+                             "id": a.get("id"), "time": parse_time(a.get("timestamp")), "model": a.get("model"),
+                             "path": a.get("req_path"), "status": a.get("resp_status_code"),
+                             "duration": a.get("duration_ms"),
+                             "tokens": {k: (a.get("tokens") or {}).get(k) for k in
+                                        ("input_tokens", "output_tokens", "tokens_per_second", "prompt_per_second")},
+                         } for a in activity]},
+                "outside": [{k: v for k, v in p.items() if k != "ppid"} for p in outside],
+                "units": server_units(),
             }
 
 
@@ -900,13 +1116,13 @@ class Live:
 # Who may do what. A request straight to 127.0.0.1:8480 comes from this PC: everything. One
 # through the websites hub (nginx always sets X-Forwarded-Proto) is from anyone on the internet
 # once the site is public, so the hub says who it is (GET /api/me with its hub_session cookie):
-#   "private"            sees everything (paths, command lines, downloads)
-#   "private" + "start"  may also act: load / unload, fit-target, Add model, Rescan
+#   "private"            sees everything (paths, command lines, logs, downloads)
+#   "private" + "start"  may also act: load / unload, cancel a request, Add model, Rescan
 # Everyone else gets a read-only page without the private details. The hub not answering = nobody.
-HUB_ME = os.environ.get("LLAMA_MONITOR_HUB_ME", "http://127.0.0.1:7420/api/me")
+HUB_ME = os.environ.get("MODELS_MONITOR_HUB_ME", "http://127.0.0.1:7420/api/me")
 NOBODY = {"full": False, "act": False, "login": None}
 FULL = {"full": True, "act": True, "login": None}
-_viewers = {}  # Cookie header -> (time, access): /api/live is polled every 2 s
+_viewers = {}  # Cookie header -> (time, access)
 _viewers_lock = threading.Lock()
 
 
@@ -944,34 +1160,45 @@ def redact(value):
     return value
 
 
-SECRET_ARGS = {"api-key", "api-key-file", "hf-token", "ssl-key-file", "ssl-cert-file"}
+SECRET = re.compile(r"(api-key|token|ssl-key|password)", re.I)
+
+
+def clean_argv(argv):
+    """A command line without secrets: the value after --api-key-file & co is hidden."""
+    out, hide = [], False
+    for a in argv:
+        if hide:
+            out.append("…")
+            hide = False
+        elif SECRET.search(a):
+            out.append(a.split("=", 1)[0] + "=…" if "=" in a else a)
+            hide = "=" not in a
+        else:
+            out.append(a)
+    return out
 
 
 def public_live(data):
-    """/api/live as a visitor sees it: no other apps' command lines, unit files, download links
-    or key file paths, and ~ instead of the home folder."""
-    def server(s):
-        s = {k: v for k, v in s.items() if k != "argv"}
-        s["args"] = {k: v for k, v in s["args"].items() if k not in SECRET_ARGS}
-        s["argv"] = ["llama-server", *(f"--{k}" if v is True else f"--{k} {v}" for k, v in s["args"].items())]
-        return s
+    """/api/live as a visitor sees it: no other apps' command lines or IPs, no download state,
+    and ~ instead of the home folder."""
+    swap = data["swap"]
     return redact({
         **data,
         "home": "~",
-        "servers": [server(s) for s in data["servers"]],
+        "swap": {**swap, "inflight": [{k: v for k, v in r.items() if k != "ip"} for r in swap["inflight"]],
+                 "models": [{**m, "argv": clean_argv(m["argv"])} for m in swap["models"]]},
+        "outside": [{**p, "argv": clean_argv(p["argv"])} for p in data["outside"]],
         "gpu_procs": [{k: v for k, v in p.items() if k not in ("cmd", "unit")} for p in data["gpu_procs"]],
-        "units": [{"unit": u["unit"], "description": u["description"], "state": u.get("state"),
-                   "sub": u.get("sub"), "argv": [a for a in u["argv"] if "api-key" not in a and "token" not in a]}
-                  for u in data["units"]],
+        "units": [{**u, "argv": clean_argv(u["argv"])} for u in data["units"]],
         "downloads": [],
-        "download_folder": None,
     })
 
 
 class Handler(SimpleHTTPRequestHandler):
-    models: Models
+    files: Files
     live: Live
-    downloads: "Downloads"
+    swap: Swap
+    downloads: Downloads
     port: int
 
     def __init__(self, *a, **kw):
@@ -1008,19 +1235,26 @@ class Handler(SimpleHTTPRequestHandler):
         if not self._host_ok():
             return self._json({"error": "bad host"}, 403)
         url = urlparse(self.path)
-        if url.path.startswith("/api/"):
-            access = self._access()
-            you = {"access": {"full": access["full"], "act": access["act"]}}
+        if not url.path.startswith("/api/"):
+            return super().do_GET()
+        access = self._access()
+        you = {"access": {"full": access["full"], "act": access["act"]}}
         if url.path == "/api/live":
-            data = {**self.live.sample(), "downloads": self.downloads.list(),
-                    "download_folder": str(self.downloads.folder)}
+            data = {**self.live.sample(), "downloads": self.downloads.list()}
             return self._json({**(data if access["full"] else public_live(data)), **you})
-        if url.path == "/api/models":
+        if url.path == "/api/files":
             # A rescan reads every folder under the roots: only for the ones who may act
             refresh = "refresh=1" in url.query and access["act"]
-            data = self.models.result if (self.models.result and not refresh) else self.models.scan()
+            data = self.files.result if (self.files.result and not refresh) else self.files.scan()
             return self._json({**(data if access["full"] else redact(data)), **you})
-        return super().do_GET()
+        if url.path == "/api/log":
+            if not access["full"]:
+                return self._json({"error": "sign in on the hub to read the logs"}, 403)
+            model = dict(urllib.parse.parse_qsl(url.query)).get("model", "")
+            if model not in {m["id"] for m in self.live.sample()["swap"]["models"]}:
+                return self._json({"error": "no such model"}, 404)
+            return self._json({"log": self.swap.log(model)})
+        return self._json({"error": "not found"}, 404)
 
     def do_POST(self):
         if not self._host_ok():
@@ -1028,7 +1262,7 @@ class Handler(SimpleHTTPRequestHandler):
         if not self._access()["act"]:
             return self._json({"error": "read-only: sign in on the hub (with the start permission) to do this"}, 403)
         origin = self.headers.get("Origin")
-        # Through the websites hub (nginx at <hub>/llama-monitor/): the page's address is in X-Forwarded-Host
+        # Through the websites hub (nginx at <hub>/models-monitor/): the page's address is in X-Forwarded-Host
         if origin and urlparse(origin).netloc not in {self.headers.get("Host"), self.headers.get("X-Forwarded-Host")}:
             return self._json({"error": "bad origin"}, 403)
         if self.headers.get("Content-Type") != "application/json":
@@ -1038,81 +1272,65 @@ class Handler(SimpleHTTPRequestHandler):
         except ValueError:
             return self._json({"error": "bad json"}, 400)
 
-        # Load / unload a model of a router (only a llama-server router this page found)
-        if self.path == "/api/router":
-            action, port, model = body.get("action"), body.get("port"), body.get("model")
-            if action not in ("load", "unload") or not isinstance(model, str):
-                return self._json({"error": "bad request"}, 400)
-            routers = {s["port"] for s in self.live.sample()["servers"] if s.get("role") == "router"}
-            if port not in routers:
-                return self._json({"error": "no router on that port"}, 404)
-            try:
-                res = http_json(port, f"/models/{action}", timeout=10, body={"model": model})
-            except urllib.error.HTTPError as e:
-                try:
-                    msg = json.loads(e.read()).get("error", {}).get("message")
-                except Exception:  # noqa: BLE001
-                    msg = None
-                return self._json({"error": msg or f"HTTP {e.code}"}, 502)
-            except Exception as e:  # noqa: BLE001
-                return self._json({"error": str(e)}, 502)
-            return self._json({"ok": True, "result": res})
+        try:
+            if self.path == "/api/model":
+                action, model = body.get("action"), body.get("model")
+                if model not in {m["id"] for m in self.live.sample()["swap"]["models"]} or action not in ("load", "unload"):
+                    return self._json({"error": "bad request"}, 400)
+                q = urllib.parse.quote(model, safe="")
+                if action == "unload":
+                    self.swap.request(f"/api/models/unload/{q}", body={}, timeout=60, raw=True)
+                else:
+                    # Loading is any request to the model: in the background (big models take a minute)
+                    threading.Thread(target=self._quiet, args=(f"/upstream/{q}/",), daemon=True).start()
+                return self._json({"ok": True})
+            if self.path == "/api/unload-all":
+                self.swap.request("/api/models/unload", body={}, timeout=60, raw=True)
+                return self._json({"ok": True})
+            if self.path == "/api/request/cancel":
+                rid = str(body.get("id", ""))
+                if not rid.isdigit():
+                    return self._json({"error": "bad request"}, 400)
+                self.swap.request(f"/api/inflight/{rid}/cancel", body={}, timeout=10, raw=True)
+                return self._json({"ok": True})
+        except urllib.error.HTTPError as e:
+            return self._json({"error": f"llama-swap answered {e.code}: {e.read().decode(errors='replace')[:200]}"}, 502)
+        except Exception as e:  # noqa: BLE001
+            return self._json({"error": f"llama-swap is not answering: {getattr(e, 'reason', e)}"}, 502)
 
-        # Set (or reset to llama.cpp's default) a router's --fit-target, in the [*] section of its
-        # preset file, then make it re-read the file. The router unloads the models whose settings
-        # changed: the ones that were loaded are loaded again with the new value.
-        if self.path == "/api/router/fit-target":
-            port, mib = body.get("port"), body.get("mib")
-            if mib is not None and (not isinstance(mib, int) or isinstance(mib, bool) or not 0 <= mib <= 1 << 20):
-                return self._json({"error": "fit-target is a number of MiB"}, 400)
-            router = next((s for s in self.live.sample()["servers"]
-                           if s.get("role") == "router" and s["port"] == port), None)
-            if not router:
-                return self._json({"error": "no router on that port"}, 404)
-            preset = router["args"].get("models-preset")
-            if not isinstance(preset, str):
-                return self._json({"error": "this router has no --models-preset file"}, 400)
-            try:
-                set_preset_key(preset, "*", "fit-target", None if mib is None else str(mib))
-            except OSError as e:
-                return self._json({"error": f"can't write {preset}: {e.strerror}"}, 500)
-            loaded = [m["id"] for m in router.get("router_models") or [] if m.get("status") in ("loaded", "loading")]
-            try:
-                http_json(port, "/models?reload=1", timeout=10)
-            except Exception as e:  # noqa: BLE001
-                return self._json({"error": f"saved, but the router didn't reload: {e}"}, 502)
-            if loaded:
-                threading.Thread(target=reload_models, args=(port, loaded), daemon=True).start()
-            return self._json({"ok": True, "reloaded": loaded})
-
-        # Add model: download a .gguf link (with its other parts), or cancel / clear one
         if self.path == "/api/download":
             if isinstance(body.get("cancel"), int):
                 return self._json({"ok": self.downloads.cancel(body["cancel"])})
             if not isinstance(body.get("url"), str):
                 return self._json({"error": "bad request"}, 400)
             try:
-                return self._json({"ok": True, "id": self.downloads.add(body["url"])})
+                return self._json({"ok": True, "id": self.downloads.add(body["url"], body.get("kind", "llm"))})
             except (ValueError, OSError) as e:
                 return self._json({"error": str(e)}, 400)
         return self._json({"error": "not found"}, 404)
+
+    def _quiet(self, path):
+        try:
+            self.swap.request(path, timeout=900, raw=True)
+        except Exception:  # noqa: BLE001  (a 404 from the server's root still means it's loaded)
+            pass
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--port", type=int, default=8480)
-    p.add_argument("--models", action="append", help="folder with .gguf files (repeatable, default: ~/dev/ai)")
-    p.add_argument("--download-to", default=str(HOME / "dev/ai/llama/models"),
-                   help="where Add model downloads (default: ~/dev/ai/llama/models)")
+    p.add_argument("--swap", default=os.environ.get("LLAMA_SWAP_URL", "http://127.0.0.1:8094"),
+                   help="llama-swap's address (default: http://127.0.0.1:8094)")
     args = p.parse_args()
 
-    Handler.models = Models(args.models or [str(HOME / "dev/ai")])
-    Handler.downloads = Downloads(args.download_to, Handler.models)
-    Handler.live = Live()
+    Handler.files = Files()
+    Handler.downloads = Downloads(Handler.files)
+    Handler.swap = Swap(args.swap)
+    Handler.live = Live(Handler.swap)
     Handler.port = args.port
-    threading.Thread(target=Handler.models.scan, daemon=True).start()  # warm the cache
+    threading.Thread(target=Handler.files.scan, daemon=True).start()  # warm the cache
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"llama-monitor on http://localhost:{args.port}", flush=True)
+    print(f"Models monitor on http://localhost:{args.port}", flush=True)
     server.serve_forever()
 
 

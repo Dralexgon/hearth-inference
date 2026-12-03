@@ -1,51 +1,51 @@
-# llama-monitor
+# Models monitor
 
-A local page to watch my llama.cpp setup: every GGUF model I have, how it's set up, which ones
-are in VRAM right now, and the state of the GPU.
+A local page for my AI models: what holds the GPU right now, what waits for it, and every model
+file on disk. The models are run by [llama-swap](https://github.com/mostlygeek/llama-swap), one at
+a time (text models on `llama-server`, image models on `sd-server` from stable-diffusion.cpp), so
+two apps can't fill the VRAM at once.
 
-- Run `./run.sh` (or **▶ Start** on its card in [Alex's portal](https://github.com/Dralexgon/portal)), then open
-  <http://localhost:8480>. Python standard library only, no build step. Live data refreshes every
-  2 s (**Live** pauses it, and it stops while the tab is hidden).
-- **Tiles + VRAM bar**: VRAM used / free, GPU busy, temperature, power, GTT, RAM, from the amdgpu
-  sysfs. The bar splits the VRAM per process (from each process's DRM fdinfo): llama-servers in
-  violet / pink, desktop apps in blue / teal, and the rest (driver, other users' processes) hatched.
-  The red line is the highest `--fit-target`: what llama.cpp keeps free for the desktop. Sparklines
-  show the last 5 minutes.
-- **Servers**: every running `llama-server` process (found in `/proc`, with its port, unit, VRAM,
-  RAM, CPU and arguments) and its API: `/props` (context, slots, quant, chat template caps, default
-  sampling), and for a router (`--models-preset`, like `llama-router` on 8094) its models, with
-  **Load** / **Unload** buttons and its `[*]` preset. **VRAM left free** sets the router's `--fit-target` in
-  the `[*]` of its preset file (or removes it: llama.cpp's default, 1024 MiB), makes it re-read the
-  file and loads the model that was loaded again. A preset in the Nix store is read-only: my
-  `llama-router` unit copies it to `~/.local/state/llama-router/models.ini` and keeps the value. A router's model processes are shown under it.
-  `llama-server` units that aren't running (`~/.config/systemd/user`, `/etc/systemd/user`, and the
-  ones Fireside / Nova write in `/run/user/<uid>/systemd`) are listed as stopped.
-  - `/slots` isn't asked of servers with `--sleep-idle-seconds`: it counts as activity and would
-    keep the model from ever sleeping.
-- **Models**: every `.gguf` under `~/dev/ai` (symlinks merged with their file), grouped by folder,
-  read from the GGUF header: parameters, quant and bits per weight, trained context, layers, heads,
-  experts, vocabulary, licence, base model, weights by tensor type, chat template, all metadata.
-  **Used by** shows which server runs it, which router preset offers it (with the settings it gets),
-  and which unit uses it. Other folders: `./run.sh --models ~/a --models /b`. Change the port with `--port`.
-- **Add model**: paste a `.gguf` link (a Hugging Face file page or download link) and it downloads into
-  `~/dev/ai/llama/models` (`--download-to` to change it), with progress, speed and time left, then
-  rescans. A split model (`-00001-of-00003.gguf`) brings all its parts. The file is written as
-  `.part` until complete: **Stop** keeps it, and the same link given again resumes it. It checks the
-  disk space first, and sends `~/.cache/huggingface/token` to Hugging Face when there is one (gated models).
-- The router has an API key (its public Funnel: `~/dev/ai/llama-funnel`): the monitor sends the
-  one in `~/dev/ai/llama-funnel/api-key` (or `$LLAMA_API_KEY_FILE`) when it exists.
-- The only things it writes are the router's load / unload, the `fit-target` in its preset, and
-  the models it downloads. It only listens on `127.0.0.1` and checks
-  the `Host` header (DNS rebinding); POSTs check the `Origin`.
-- **Who can do what.** Straight on `127.0.0.1:8480` (this PC): everything. Through the websites hub
-  (nginx adds `X-Forwarded-Proto`), the hub says who is looking (its `/api/me`, with the
-  `hub_session` cookie; `$LLAMA_MONITOR_HUB_ME` to change it): `private` sees everything,
-  `private` + `start` may also load / unload, set the fit-target, add models and rescan. Everyone
-  else (the site made public on the hub) gets a read-only page: no buttons, every POST refused, no
-  other apps' command lines, unit files, downloads or key file paths, and `~` instead of the home
-  folder. The hub not answering counts as nobody.
-- GGUF metadata is only shown as numbers where numbers belong, and escaped everywhere: a file's
-  header could hold HTML, and the page shares the hub's address. Links from it are `https://` only.
-  The Hugging Face token isn't sent on when a download redirects to another host.
+- Run `./run.sh` (or **▶ Start** on its card in [Alex's portal](https://github.com/Dralexgon/portal)),
+  then open <http://localhost:8480>. Python standard library only, no build step. Live data
+  refreshes every 2 s (**Live** pauses it, and it stops while the tab is hidden).
+  `--port` changes the port, `--swap` (or `$LLAMA_SWAP_URL`) llama-swap's address (default
+  `http://127.0.0.1:8094`).
+- **The GPU**: one bar for the VRAM, split by who holds it (from each process's DRM fdinfo): the
+  text model in violet, the image model in blue, servers outside llama-swap in amber, the desktop
+  in grey, the driver hatched. Under it, the model that is loaded, how long ago, and when it will
+  unload on its own (`ttl` in llama-swap's config, 10 min), with **Unload**; then the requests
+  running or waiting for the GPU, which app sent them (from the User-Agent) and **Cancel**. GPU
+  busy, temperature, power, shared memory and RAM come from the amdgpu sysfs.
+- **Models in llama-swap**: every model in its config, text or image, with its state, its command
+  line, **Load** / **Unload** and its log.
+- **Last requests**: llama-swap's activity: model, app, tokens, speed, duration.
+- **Files on disk**: every `.gguf` under `~/dev/ai`, and the image models in
+  `~/dev/ai/comfyui/models` (checkpoints, diffusion models, text encoders, VAEs, LoRAs, upscalers).
+  GGUF headers give parameters, quant, context, layers, chat template and all the metadata;
+  safetensors headers give the size, dtype and model family (SDXL, FLUX, Z-Image, Chroma), and for
+  a LoRA what it was trained on. **Used by** shows which llama-swap model or running server uses it.
+- **Add model**: paste a Hugging Face link to a `.gguf` or `.safetensors` file and pick what it is.
+  A text model goes to `~/dev/ai/llama/models`, an image file to its folder in
+  `~/dev/ai/comfyui/models` (a LoRA to `loras/`, imagegen lists it straight away). Progress, speed
+  and time left are shown. A split model (`-00001-of-00003.gguf`) brings all its parts. The file is
+  written as `.part` until complete: **Stop** keeps it, and the same link given again resumes it.
+  It checks the disk space first, and sends `~/.cache/huggingface/token` to Hugging Face when there
+  is one (gated models), never to another host after a redirect.
+- **Outside llama-swap**: apps that still run their own `llama-server` / `sd-server` (Fireside,
+  Nova…) and every process using the GPU.
+- llama-swap has an API key (its public Funnel: `~/dev/ai/llama-funnel`): the monitor sends the one
+  in `~/dev/ai/llama-funnel/api-key` (or `$LLAMA_API_KEY_FILE`) when it exists.
+- The only things it changes are llama-swap's load / unload / cancel and the files it downloads.
+  It only listens on `127.0.0.1` and checks the `Host` header (DNS rebinding); POSTs check the
+  `Origin`.
+- **Who can do what.** Straight on `127.0.0.1:8480` (this PC): everything. Through the portal
+  (nginx adds `X-Forwarded-Proto`), the portal says who is looking (its `/api/me`, with the
+  `hub_session` cookie; `$MODELS_MONITOR_HUB_ME` to change it): `private` sees everything,
+  `private` + `start` may also load, unload, cancel, add models and rescan. Everyone else (the site
+  made public) gets a read-only page: no buttons, every POST refused, no logs, downloads, IPs or
+  other apps' units, secrets hidden in command lines, and `~` instead of the home folder. The portal not answering
+  counts as nobody.
+- Model metadata is escaped everywhere (a file's header could hold HTML, and the page shares the
+  portal's address), and links from it are `https://` only.
 
 Made by Dralexgon.

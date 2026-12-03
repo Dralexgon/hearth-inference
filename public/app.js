@@ -1,735 +1,552 @@
-// llama-monitor: draws /api/live (GPU, servers, every GPU user) every 2 s and /api/models (the GGUFs).
+// Models monitor: draws /api/live (GPU, llama-swap, processes) every 2 s and /api/files (model files).
+// A section is redrawn only when its data changed, so open rows, logs and focus stay put.
 
-const $ = (sel) => document.querySelector(sel);
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-
-const LIVE_EVERY = 2000;
-const MODELS_EVERY = 60000;
-const HISTORY = 150; // samples kept for the sparklines (5 min at 2 s)
-
-let live = null;    // last /api/live answer
-let models = null;  // last /api/models answer
-let paused = false;
-let kind = "all";
-let query = "";
-const history = []; // { t, vram, busy }
-const open = new Set(); // keys of the expanded rows (kept across redraws)
-const drawn = {};       // last HTML per container: only touch the DOM when it changed
+const $ = (id) => document.getElementById(id);
+const state = {
+  live: null, files: null, access: { full: false, act: false },
+  paused: false, modelKind: "all", fileKind: "all", search: "",
+  open: new Set(), logs: {}, drawn: {},
+};
 
 // ---------- Formatting ----------
 
-const GiB = 1024 ** 3, MiB = 1024 ** 2;
-const bytes = (b) => (b == null ? "–" : b >= GiB ? `${(b / GiB).toFixed(b >= 10 * GiB ? 1 : 2)} GiB` : b >= MiB ? `${Math.round(b / MiB)} MiB` : `${Math.round(b / 1024)} KiB`);
-const isNum = (n) => typeof n === "number" && Number.isFinite(n);
-// A number from the server, else its escaped text: never raw HTML in the page
-const numOr = (n, dash = "–") => (n == null ? dash : isNum(n) ? n.toLocaleString("en") : esc(n));
-const count = (n) => (n == null ? "–" : !isNum(n) ? esc(n) : n >= 1e9 ? `${(n / 1e9).toFixed(2)} B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} M` : n.toLocaleString("en"));
-const tokens = (n) => (n == null ? "–" : !isNum(n) ? esc(n) : n >= 1024 && n % 1024 === 0 ? `${n / 1024}k` : n.toLocaleString("en"));
-const pct = (a, b) => (a != null && b ? Math.round((100 * a) / b) : null);
-const tilde = (p) => (live && p && p.startsWith(live.home) ? "~" + p.slice(live.home.length) : p || "");
-const canAct = () => live?.access?.act === true;
-const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
-
-function since(unix) {
-  const s = Math.max(0, Date.now() / 1000 - unix);
-  if (s < 60) return `${Math.round(s)} s`;
-  if (s < 3600) return `${Math.floor(s / 60)} min`;
-  if (s < 86400) return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
-  return `${Math.floor(s / 86400)} d ${Math.floor((s % 86400) / 3600)} h`;
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+function bytes(n, digits = 1) {
+  if (n == null) return "?";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i >= 3 ? digits : 0)} ${units[i]}`;
+}
+const gib = (n) => (n / 2 ** 30).toFixed(1);
+function count(n) {
+  if (n == null) return "?";
+  if (n >= 1e9) return `${(n / 1e9).toFixed(n >= 1e10 ? 0 : 1)} B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(0)} M`;
+  return String(n);
+}
+function duration(s) {
+  if (s == null) return "?";
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  const h = Math.floor(s / 3600);
+  return `${h} h ${Math.round((s % 3600) / 60)} min`;
+}
+const ago = (t) => (t ? `${duration(Date.now() / 1000 - t)} ago` : "never");
+const home = (p) => (state.live?.home && p ? String(p).replace(state.live.home, "~") : p);
+const tag = (text, tone = "") => `<span class="tag"${tone ? ` data-tone="${tone}"` : ""}>${esc(text)}</span>`;
+function facts(pairs) {
+  const items = pairs.filter(([, v]) => v != null && v !== "" && v !== false);
+  return `<dl class="facts">${items.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join("")}</dl>`;
 }
 
-// A per-layer array (some models change the head count per layer): "8" or "4–16"
-function layers(v) {
-  if (v == null) return "–";
-  if (typeof v === "object" && Array.isArray(v.array) && v.array.every(isNum)) {
-    const vals = v.array, lo = Math.min(...vals), hi = Math.max(...vals);
-    return lo === hi ? String(lo) : `${lo}–${hi}`;
-  }
-  if (typeof v === "object" && isNum(v.array_len)) return `${v.array_len} values`;
-  return Array.isArray(v) ? layers({ array: v }) : esc(isNum(v) ? v : JSON.stringify(v));
+// What a request is, from its path
+function action(path) {
+  if (!path) return "request";
+  if (path.includes("chat/completions") || path.endsWith("/messages") || path.includes("/responses")) return "chat";
+  if (path.includes("txt2img") || path.includes("images/generations") || path.includes("img_gen")) return "picture";
+  if (path.includes("img2img") || path.includes("images/edits")) return "picture edit";
+  if (path.includes("embeddings")) return "embedding";
+  if (path.includes("/completions")) return "completion";
+  if (path === "/" || path.endsWith("/upstream/")) return "load";
+  return path;
 }
 
-function toast(msg) {
-  const t = $("#toast");
-  t.textContent = msg;
-  t.hidden = false;
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (t.hidden = true), 2800);
-}
+// ---------- Data ----------
 
-function paint(id, html) {
-  if (drawn[id] === html) return;
-  drawn[id] = html;
-  // Keep what's being typed in a field of this panel across the redraw
-  const el = $(id), active = document.activeElement;
-  const typing = active?.id && active.matches("input") && el.contains(active) ? { id: active.id, value: active.value } : null;
-  el.innerHTML = html;
-  if (typing) {
-    const input = document.getElementById(typing.id);
-    if (input) { input.value = typing.value; input.focus(); }
-  }
-}
-
-// A collapsible box that stays open across redraws
-const more = (key, summary, content) =>
-  `<details class="more" data-key="${esc(key)}" ${open.has(key) ? "open" : ""}><summary>${summary}</summary>${content}</details>`;
-
-// ---------- Derived ----------
-
-// Every path a model is seen at (the file and its symlinks)
-const pathsOf = (m) => [m.path, ...(m.links || [])];
-
-const serverModel = (s) => s.props?.model_path || (typeof s.args.model === "string" ? s.args.model : null);
-const serverName = (s) => {
-  if (s.parent) return s.props?.model_alias || s.args.alias || `child :${s.port}`;
-  if (s.unit && !s.unit.endsWith(".scope")) return s.unit.replace(/\.service$/, "");
-  return `llama-server${s.port ? ` :${s.port}` : ""}`;
-};
-
-function serverState(s) {
-  if (!s.port) return { tone: "amber", label: "starting" };
-  if (!s.health && s.api_error) {
-    return /load/i.test(s.api_error) ? { tone: "amber", label: "loading" } : { tone: "rose", label: "not answering" };
-  }
-  if (s.role === "router") return { tone: "sky", label: "router" };
-  if (s.props?.is_sleeping) return { tone: "amber", label: "sleeping" };
-  if (s.slots?.some((x) => x.busy)) return { tone: "violet", label: "working" };
-  return { tone: "emerald", label: "ready" };
-}
-
-// Who uses a model: running servers, router presets, unit files
-function usage(m) {
-  const paths = pathsOf(m);
-  const out = { running: [], presets: [], units: [] };
-  if (!live) return out;
-  for (const s of live.servers) {
-    if (paths.includes(serverModel(s))) out.running.push({ s, as: "model" });
-    else if (paths.includes(s.args.mmproj)) out.running.push({ s, as: "mmproj" });
-    if (s.preset) {
-      for (const [id, sec] of Object.entries(s.preset)) {
-        if (id !== "*" && (paths.includes(sec.model) || paths.includes(sec.mmproj))) {
-          out.presets.push({ router: s, id, settings: { ...(s.preset["*"] || {}), ...sec }, own: sec });
-        }
-      }
-    }
-  }
-  for (const u of live.units) {
-    const i = u.argv.findIndex((a) => a === "-m" || a === "--model" || a === "--mmproj" || a === "-mm");
-    if (i >= 0 && paths.includes(u.argv[i + 1])) out.units.push(u);
-  }
-  return out;
-}
-
-const loadedVram = (m) => usage(m).running.filter((r) => r.as === "model").reduce((a, r) => a + (r.s.vram || 0), 0);
-
-// ---------- Stats + VRAM ----------
-
-function drawStats() {
-  const g = live.gpus[0];
-  const tiles = [];
-  const tile = (label, value, sub, tone = "slate") =>
-    tiles.push(`<div class="stat" data-tone="${tone}"><span class="stat__count">${value}</span><span class="stat__label">${label}</span>${sub ? `<span class="stat__sub">${sub}</span>` : ""}</div>`);
-  if (g) {
-    const used = pct(g.vram_used, g.vram_total);
-    tile("VRAM used", bytes(g.vram_used), `${used}% of ${bytes(g.vram_total)}`, used > 90 ? "rose" : used > 75 ? "amber" : "violet");
-    tile("VRAM free", bytes(g.vram_total - g.vram_used), "", "emerald");
-    tile("GPU busy", `${g.busy ?? "–"}%`, g.clocks?.sclk ? `${Math.round(g.clocks.sclk)} MHz` : "", g.busy > 80 ? "amber" : "sky");
-    const t = g.temps?.junction ?? g.temps?.edge;
-    tile("Temperature", t != null ? `${Math.round(t)}°` : "–", g.temps?.mem != null ? `VRAM ${Math.round(g.temps.mem)}°` : "", t > 90 ? "rose" : t > 75 ? "amber" : "slate");
-    tile("Power", g.power != null ? `${Math.round(g.power)} W` : "–", g.power_cap ? `of ${Math.round(g.power_cap)} W${g.fan_rpm != null ? ` · fan ${g.fan_rpm} rpm` : ""}` : "");
-    tile("Shared (GTT)", bytes(g.gtt_used), `of ${bytes(g.gtt_total)}`);
-  } else {
-    tile("GPU", "none", "no amdgpu card found");
-  }
-  const r = live.ram;
-  tile("RAM used", bytes(r.total - r.available), `of ${bytes(r.total)} · load ${live.load[0]}`, pct(r.total - r.available, r.total) > 90 ? "rose" : "slate");
-  const loaded = live.servers.filter((s) => s.role !== "router" && serverModel(s));
-  tile("Loaded models", loaded.length, `${plural(live.servers.length, "llama-server")}`, loaded.length ? "emerald" : "slate");
-  paint("#stats", tiles.join(""));
-}
-
-const LLAMA_TINTS = ["#8b5cf6", "#d946ef", "#6366f1", "#ec4899", "#a855f7"];
-const APP_TINTS = ["#0ea5e9", "#14b8a6", "#64748b", "#f59e0b", "#94a3b8"];
-
-function drawVram() {
-  const g = live.gpus[0];
-  if (!g) return paint("#vram", `<p class="hint">No GPU with VRAM info in /sys/class/drm.</p>`);
-  const procs = live.gpu_procs.filter((p) => p.pdev === g.pdev);
-  const segs = [];
-  let listed = 0;
-  procs.filter((p) => p.llama && p.vram > 16 * MiB).forEach((p, i) => {
-    const s = live.servers.find((x) => x.pid === p.pid);
-    segs.push({ label: s ? serverName(s) : "llama-server", size: p.vram, tint: LLAMA_TINTS[i % LLAMA_TINTS.length] });
-    listed += p.vram;
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? {} : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
-  const apps = procs.filter((p) => !p.llama);
-  apps.slice(0, 4).forEach((p, i) => {
-    segs.push({ label: p.name, size: p.vram, tint: APP_TINTS[i] });
-    listed += p.vram;
-  });
-  const rest = apps.slice(4).reduce((a, p) => a + p.vram, 0);
-  if (rest) { segs.push({ label: `${apps.length - 4} other apps`, size: rest, tint: APP_TINTS[4] }); listed += rest; }
-  const unknown = g.vram_used - listed;
-  if (unknown > 32 * MiB) segs.push({ label: "driver, other users", size: unknown, tint: "#94a3b8", hatch: true });
-
-  // --fit-target: the VRAM llama.cpp leaves free (the highest one asked by a running server)
-  const fit = Math.max(0, ...live.servers.filter((s) => s.args.fit === "on" || s.args.fit === true)
-    .map((s) => Number(s.args["fit-target"] ?? 1024) * MiB));
-  const mark = fit ? `<span class="bar-mark" style="left:${(100 * (g.vram_total - fit)) / g.vram_total}%" title="--fit-target ${fit / MiB} MiB: llama.cpp keeps this much free"></span>` : "";
-
-  const free = g.vram_total - g.vram_used;
-  paint("#vram", `
-    <div class="panel__head">
-      <h2>${esc(g.name || g.card)}</h2>
-      <span>${bytes(g.vram_used)} used · ${bytes(free)} free · ${bytes(g.vram_total)}</span>
-    </div>
-    <div class="bar-wrap">
-      <div class="bar">${segs.map((s) => `<span class="bar__seg" style="--tint:${s.tint};flex:0 0 ${(100 * s.size) / g.vram_total}%" ${s.hatch ? "data-hatch" : ""} title="${esc(s.label)}: ${bytes(s.size)}"></span>`).join("")}</div>
-      ${mark}
-    </div>
-    <ul class="legend">
-      ${segs.map((s) => `<li><span class="dot" style="background:${s.tint}"></span>${esc(s.label)} <b>${bytes(s.size)}</b></li>`).join("")}
-      <li><span class="dot" style="background:var(--raised);box-shadow:inset 0 0 0 1px var(--line)"></span>free <b>${bytes(free)}</b></li>
-      ${fit ? `<li><span class="dot" style="background:var(--rose);width:3px"></span>--fit-target <b>${bytes(fit)}</b></li>` : ""}
-    </ul>
-    <div class="spark">
-      ${spark("VRAM used", history.map((h) => h.vram), "%", "violet")}
-      ${spark("GPU busy", history.map((h) => h.busy), "%", "sky")}
-    </div>`);
-}
-
-function spark(label, vals, unit, tone) {
-  const n = HISTORY - 1;
-  if (vals.length < 2) vals = [];
-  const pts = vals.map((v, i) => [(100 * (n - (vals.length - 1 - i))) / n, 40 - (40 * Math.min(100, v ?? 0)) / 100]);
-  const line = pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(2)},${p[1].toFixed(2)}`).join("");
-  const area = pts.length ? `${line}L${pts.at(-1)[0]},40L${pts[0][0]},40Z` : "";
-  const now = vals.at(-1);
-  return `<figure data-tone="${tone}">
-    <figcaption><span>${label} · last 5 min</span><span>${now != null ? Math.round(now) + unit : "–"}</span></figcaption>
-    <svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><path class="area" d="${area}"/><path class="line" d="${line}"/></svg>
-  </figure>`;
-}
-
-// ---------- Servers ----------
-
-const HIDDEN_ARGS = new Set(["host", "port", "model", "alias", "log-colors", "mmproj", "models-preset"]);
-
-function chips(obj, from) {
-  const entries = Object.entries(obj).filter(([k]) => !HIDDEN_ARGS.has(k));
-  if (!entries.length) return `<p class="hint">Defaults only.</p>`;
-  return `<div class="chips">${entries.map(([k, v]) =>
-    `<span class="chip" ${from?.[k] ? 'data-from="preset"' : ""}><span>${esc(k)}</span>${v === true ? "on" : esc(v)}</span>`).join("")}</div>`;
-}
-
-function serverHtml(s, child = false) {
-  const st = serverState(s);
-  const key = `server:${s.pid}`;
-  const model = serverModel(s);
-  const p = s.props || {};
-  const badges = [`<span class="badge" data-tone="${st.tone}"><span class="dot"></span>${st.label}</span>`];
-  if (s.vram > 16 * MiB) badges.push(`<span class="badge" data-tone="violet">${bytes(s.vram)} VRAM</span>`);
-  if (s.rss > 256 * MiB) badges.push(`<span class="badge" data-tone="slate">${bytes(s.rss)} RAM</span>`);
-  if (s.cpu != null && s.cpu >= 5) badges.push(`<span class="badge" data-tone="amber">CPU ${Math.round(s.cpu)}%</span>`);
-  const kids = live.servers.filter((x) => x.parent === s.pid);
-  const loadedKids = kids.map((x) => x.props?.model_alias || x.args.alias).filter(Boolean);
-
-  const facts = [
-    ["Port", s.port ? `<a href="http://localhost:${s.port}" target="_blank" rel="noopener">${s.port}</a>` : "–"],
-    ["PID", s.pid],
-    ["Unit", s.unit ? `<code>${esc(s.unit)}</code>` : "–"],
-    ["Up for", since(s.started)],
-    ...(s.role === "router" ? [
-      ["Models at once", numOr(p.max_instances)],
-      ["Autoload", p.autoload ? "yes" : "no"],
-    ] : [
-      ["Model", model ? `<code>${esc(model.split("/").pop())}</code>` : "–"],
-      ["Context", p.n_ctx ? `${tokens(p.n_ctx)} tokens${p.total_slots > 1 ? ` · ${numOr(p.total_slots)} slots` : ""}` : "–"],
-      ["Quant", esc(p.model_ftype || "–")],
-      ["Vision", p.modalities?.vision ? "yes" : "no"],
-    ]),
-    ["VRAM", bytes(s.vram)],
-    ["Shared (GTT)", bytes(s.gtt)],
-    ["RAM", bytes(s.rss)],
-    ["CPU", s.cpu != null ? `${s.cpu}%` : "…"],
-    ["Build", esc(p.build || "–")],
-  ];
-
-  let body = `<dl class="kv">${facts.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl>`;
-  if (s.api_error && !s.health) body += `<p class="error">API: ${esc(s.api_error)}</p>`;
-  body += `<div class="section"><h3>Settings</h3>${chips(s.args)}</div>`;
-
-  if (s.role === "router") {
-    if (s.preset?.["*"]) body += `<div class="section"><h3>Preset for every model <small class="muted">[*]</small></h3>${chips(s.preset["*"])}</div>`;
-    if (s.preset && canAct()) {
-      const set = s.preset["*"]?.["fit-target"];
-      body += `<div class="section"><h3>VRAM left free <small class="muted">--fit-target</small></h3>
-        <form class="fit-form" data-fit="${s.port}">
-          <label class="field"><input id="fit-${s.port}" type="number" min="0" step="256" value="${esc(set ?? 1024)}" aria-label="fit-target in MiB"><span>MiB</span></label>
-          <button class="btn btn-small" type="submit">Apply</button>
-          ${set != null ? `<button class="btn btn-small btn-ghost" type="button" data-fit-reset>Default (1024)</button>` : `<span class="muted">llama.cpp's default</span>`}
-        </form>
-        <p class="hint">--fit fills the VRAM but keeps this much free. Applying it unloads the loaded model and loads it again with the new value.</p></div>`;
-    }
-  } else {
-    const caps = p.template_caps || {};
-    const capList = [["tools", caps.supports_tools], ["parallel tool calls", caps.supports_parallel_tool_calls],
-      ["system role", caps.supports_system_role], ["reasoning effort", caps.supports_reasoning_effort]];
-    body += `<div class="section"><h3>Chat template</h3><div class="chips">${capList.map(([k, v]) =>
-      `<span class="chip"><span>${k}</span>${v ? "yes" : "no"}</span>`).join("")}</div></div>`;
-    if (s.sampling && Object.keys(s.sampling).length) {
-      body += `<div class="section"><h3>Default sampling</h3><div class="chips">${Object.entries(s.sampling).map(([k, v]) =>
-        `<span class="chip"><span>${esc(k)}</span>${typeof v === "number" ? +v.toFixed(3) : esc(v)}</span>`).join("")}</div></div>`;
-    }
-    if (s.slots) {
-      body += `<div class="section"><h3>Slots</h3><div class="slots">${s.slots.map((x) =>
-        `<span class="slot" data-tone="${x.busy ? "violet" : "slate"}">#${numOr(x.id)} ${x.busy ? "working" : "idle"}${x.prompt_tokens ? ` · ${tokens(x.prompt_tokens)} prompt tokens` : ""}${x.busy && x.decoded ? ` · ${numOr(x.decoded)} out` : ""}</span>`).join("")}</div></div>`;
-    } else if (!p.is_sleeping && s.props) {
-      body += `<p class="hint">Slots aren't polled: asking for them counts as activity and would keep this model from sleeping (<code>--sleep-idle-seconds ${esc(s.args["sleep-idle-seconds"])}</code>).</p>`;
-    }
-  }
-  body += more(`${key}:cmd`, "Full command", `<pre>${esc(s.argv.join(" "))}</pre>`);
-
-  return `
-    <details class="repo${child ? " child" : ""}" data-key="${key}" ${open.has(key) ? "open" : ""}>
-      <summary class="repo__head">
-        <span class="dot" data-tone="${st.tone}"></span>
-        <span class="repo__title">
-          <span class="repo__name">${esc(serverName(s))}${s.port ? `<small>:${s.port}</small>` : ""}</span>
-          <span class="repo__meta">
-            ${s.role === "router"
-              ? `<span>${plural((s.router_models || []).length, "model")}${loadedKids.length ? ` · loaded: ${esc(loadedKids.join(", "))}` : " · none loaded"}</span>`
-              : `<code class="path">${esc(tilde(model) || "no model")}</code>${p.n_ctx ? `<span>${tokens(p.n_ctx)} ctx</span>` : ""}`}
-            <span>up ${since(s.started)}</span>
-          </span>
-        </span>
-        <span class="badges">${badges.join("")}</span>
-        ${s.role === "router" ? routerModelsHtml(s) : ""}
-      </summary>
-      <div class="repo__body">${body}</div>
-    </details>`;
-}
-
-// A router's models with their Load / Unload buttons: on the router's row itself, always shown
-// (not in its folded details). Clicks on them don't fold the row (the handler preventDefaults).
-function routerModelsHtml(s) {
-  const rm = s.router_models || [];
-  return `<div class="router-models router-models--head">${rm.map((m) => {
-      const tone = m.status === "loaded" ? "emerald" : m.status === "loading" ? "amber" : m.failed ? "rose" : "slate";
-      const btn = !canAct() ? "" : m.status === "loaded" || m.status === "loading"
-        ? `<button class="btn btn-small" data-router="${s.port}" data-action="unload" data-model="${esc(m.id)}">Unload</button>`
-        : `<button class="btn btn-small" data-router="${s.port}" data-action="load" data-model="${esc(m.id)}">Load</button>`;
-      return `<div class="router-model"><span class="dot" data-tone="${tone}"></span><code>${esc(m.id)}</code><span class="muted">${esc(m.status || "?")}${m.failed ? " (failed)" : ""}</span>${btn}</div>`;
-    }).join("") || `<p class="hint">None.</p>`}</div>`;
-}
-
-function unitHtml(u) {
-  const key = `unit:${u.unit}`;
-  const i = u.argv.findIndex((a) => a === "-m" || a === "--model");
-  const model = i >= 0 ? u.argv[i + 1] : null;
-  const portI = u.argv.findIndex((a) => a === "--port");
-  const transient = u.file.includes("/transient/") || u.file.startsWith("/run/");
-  return `
-    <details class="repo" data-key="${esc(key)}" ${open.has(key) ? "open" : ""}>
-      <summary class="repo__head">
-        <span class="dot" data-tone="slate"></span>
-        <span class="repo__title">
-          <span class="repo__name">${esc(u.unit.replace(/\.service$/, ""))}${portI >= 0 ? `<small>:${esc(u.argv[portI + 1])}</small>` : ""}</span>
-          <span class="repo__meta">${model ? `<code class="path">${esc(tilde(model))}</code>` : ""}<span>${esc(u.description)}</span></span>
-        </span>
-        <span class="badges"><span class="badge" data-tone="slate">${esc(u.state || "stopped")}</span></span>
-      </summary>
-      <div class="repo__body">
-        <p class="hint">Not running. ${transient ? "Written by the script that starts it (it starts it again)." : `Start it with <code>systemctl --user start ${esc(u.unit)}</code>.`} Unit file: <code>${esc(tilde(u.file))}</code></p>
-        <div class="section"><h3>Settings</h3>${chips(argsOf(u.argv))}</div>
-        ${more(`${key}:cmd`, "Full command", `<pre>${esc(u.argv.join(" "))}</pre>`)}
-      </div>
-    </details>`;
-}
-
-// Same as the server's parse_args, for unit files
-function argsOf(argv) {
-  const out = {};
-  for (let i = 1; i < argv.length; i++) {
-    const a = argv[i];
-    if (!a.startsWith("-")) continue;
-    const next = argv[i + 1];
-    if (next != null && (!next.startsWith("-") || /^-\d/.test(next))) { out[a.replace(/^-+/, "")] = next; i++; }
-    else out[a.replace(/^-+/, "")] = true;
-  }
-  return out;
-}
-
-function drawServers() {
-  const tops = live.servers.filter((s) => !s.parent).sort((a, b) => (a.port || 0) - (b.port || 0));
-  const runningUnits = new Set(live.servers.map((s) => s.unit));
-  const idle = live.units.filter((u) => !runningUnits.has(u.unit) && u.state !== "active");
-  let html = "";
-  for (const s of tops) {
-    html += serverHtml(s);
-    for (const c of live.servers.filter((x) => x.parent === s.pid)) html += serverHtml(c, true);
-  }
-  html += idle.map(unitHtml).join("");
-  $("#servers-count").textContent = `${live.servers.filter((s) => !s.parent).length} running${idle.length ? ` · ${idle.length} stopped` : ""}`;
-  paint("#servers", html ? `<div class="list">${html}</div>` : `<div class="empty">No llama-server running and no llama-server unit found.</div>`);
-}
-
-// ---------- Models ----------
-
-const KINDS = { all: "All", llm: "LLMs", mmproj: "Vision projectors", other: "Other" };
-const TYPE_TINTS = { F32: "#64748b", F16: "#94a3b8", BF16: "#94a3b8", Q8_0: "#0ea5e9", Q6_K: "#14b8a6", Q5_K: "#10b981", Q4_K: "#8b5cf6", Q3_K: "#d946ef", Q2_K: "#f43f5e", MXFP4: "#f59e0b" };
-
-function modelHtml(m) {
-  const key = `model:${m.path}`;
-  const use = usage(m);
-  const vram = loadedVram(m);
-  const runningAs = use.running.length;
-  const tone = runningAs ? "emerald" : use.presets.length || use.units.length ? "violet" : "slate";
-  const badges = [];
-  // Rounded: the exact number moves every sample, and each change redraws the list
-  if (vram) badges.push(`<span class="badge" data-tone="emerald"><span class="dot"></span>In VRAM ${(vram / GiB).toFixed(1)} GiB</span>`);
-  else if (use.running.some((r) => r.as === "mmproj")) badges.push(`<span class="badge" data-tone="emerald"><span class="dot"></span>Loaded</span>`);
-  for (const p of use.presets) badges.push(`<span class="badge" data-tone="violet">${esc(p.id)}</span>`);
-  if (m.kind === "mmproj") badges.push(`<span class="badge" data-tone="sky">vision</span>`);
-  if (m.kind === "broken") badges.push(`<span class="badge" data-tone="rose">unreadable</span>`);
-  badges.push(`<span class="badge" data-tone="slate">${bytes(m.size)}</span>`);
-
-  return `
-    <details class="repo" data-key="${esc(key)}" ${open.has(key) ? "open" : ""}>
-      <summary class="repo__head">
-        <span class="dot" data-tone="${tone}"></span>
-        <span class="repo__title">
-          <span class="repo__name">${esc(m.name)}${m.size_label ? `<small>${esc(m.size_label)}</small>` : ""}</span>
-          <span class="repo__meta">
-            <code class="path">${esc(m.file)}</code>
-            ${m.arch ? `<span>${esc(m.arch)}</span>` : ""}${m.quant ? `<span>${esc(m.quant)}</span>` : ""}
-            ${m.context_length ? `<span>${tokens(m.context_length)} ctx</span>` : ""}
-          </span>
-        </span>
-        <span class="badges">${badges.join("")}</span>
-      </summary>
-      ${open.has(key) ? `<div class="repo__body">${modelBody(m, use)}</div>` : ""}
-    </details>`;
-}
-
-function modelBody(m, use) {
-  if (m.kind === "broken") return `<p class="error">${esc(m.error)}</p><p class="hint"><code>${esc(m.path)}</code></p>`;
-  const bpw = m.params ? (m.size * 8) / m.params : null;
-  const facts = [
-    ["Parameters", count(m.params)],
-    ["Quantization", `${esc(m.quant || "–")}${bpw ? ` · ${bpw.toFixed(2)} bits/weight` : ""}`],
-    ["File size", bytes(m.size)],
-    ["Architecture", `<code>${esc(m.arch)}</code>`],
-    ["Trained context", m.context_length ? `${tokens(m.context_length)} tokens` : "–"],
-    ["Layers", numOr(m.layers)],
-    ["Embedding", numOr(m.embedding)],
-    ["Feed forward", layers(m.feed_forward)],
-    ["Heads / KV heads", m.heads != null ? `${layers(m.heads)} / ${layers(m.kv_heads)}` : "–"],
-    ["Head size", numOr(m.key_length)],
-    ...(m.experts ? [["Experts", `${numOr(m.experts_used, "?")} active of ${numOr(m.experts)}`]] : []),
-    ...(m.sliding_window ? [["Sliding window", `${tokens(m.sliding_window)} tokens`]] : []),
-    ["Vocabulary", m.vocab ? `${numOr(m.vocab)} (${esc(m.tokenizer)})` : "–"],
-    ...(m.rope_base ? [["RoPE base", numOr(m.rope_base)]] : []),
-    ["Licence", esc(m.license || "–")],
-    ...(m.author ? [["Author", esc(m.author)]] : []),
-    ...(m.quantized_by ? [["Quantized by", esc(m.quantized_by)]] : []),
-    ...(m.base_model ? [["Base model", /^https:\/\//i.test(m.base_model_repo || "") ? `<a href="${esc(m.base_model_repo)}" target="_blank" rel="noopener">${esc(m.base_model)}</a>` : esc(m.base_model)]] : []),
-    ["Modified", new Date(m.mtime * 1000).toLocaleDateString()],
-    ["Tensors", `${numOr(m.tensors)} · GGUF v${numOr(m.gguf_version)}`],
-  ];
-  let html = `<dl class="kv">${facts.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl>`;
-
-  // Where it's used, and with which settings
-  const parts = [];
-  for (const { s, as } of use.running) {
-    parts.push(`<div><p class="hint"><b>Running</b> in ${esc(serverName(s))}${s.port ? ` (:${s.port})` : ""}${as === "mmproj" ? " as its vision projector" : ""}, up ${since(s.started).replace(/ \d+ (s|min)$/, "")}</p>${chips(s.args)}</div>`);
-  }
-  for (const p of use.presets) {
-    parts.push(`<div><p class="hint"><b>Router preset</b> <code>${esc(p.id)}</code> on ${esc(serverName(p.router))} (:${p.router.port}). Outlined: set for this model, the rest comes from <code>[*]</code>.</p>${chips(p.settings, p.own)}</div>`);
-  }
-  for (const u of use.units) {
-    parts.push(`<div><p class="hint"><b>Unit</b> <code>${esc(u.unit)}</code> (${esc(u.state || "stopped")})</p>${chips(argsOf(u.argv))}</div>`);
-  }
-  html += `<div class="section"><h3>Used by</h3>${parts.length ? `<div style="display:grid;gap:10px">${parts.join("")}</div>` : `<p class="hint">Nothing that runs now or is set up (no router preset, no llama-server unit).</p>`}</div>`;
-
-  if (m.kind === "llm") {
-    html += `<div class="section"><h3>Chat template</h3><div class="chips">
-      <span class="chip"><span>present</span>${m.chat_template ? "yes" : "no"}</span>
-      <span class="chip"><span>mentions tools</span>${m.tools_in_template ? "yes" : "no"}</span>
-      <span class="chip"><span>thinking</span>${m.thinking_in_template ? "yes" : "no"}</span></div></div>`;
-  }
-
-  const total = Object.values(m.tensor_types || {}).reduce((a, b) => a + b, 0);
-  if (total) {
-    const types = Object.entries(m.tensor_types);
-    html += `<div class="section"><h3>Weights by type</h3>
-      <div class="mix">${types.map(([t, n]) => `<span style="flex:0 0 ${(100 * n) / total}%;background:${TYPE_TINTS[t] || "#a8a29e"}" title="${esc(t)}: ${count(n)}"></span>`).join("")}</div>
-      <ul class="legend" style="margin-top:4px">${types.map(([t, n]) => `<li><span class="dot" style="background:${TYPE_TINTS[t] || "#a8a29e"}"></span>${esc(t)} <b>${n / total < 0.001 ? "<0.1" : ((100 * n) / total).toFixed(1)}%</b></li>`).join("")}</ul></div>`;
-  }
-
-  const where = [`<code>${esc(m.path)}</code>`, ...(m.links || []).map((l) => `<code>${esc(l)}</code> (link)`)];
-  html += `<div class="section"><h3>Files</h3><p class="hint">${where.join("<br>")}</p></div>`;
-  const key = `model:${m.path}`;
-  if (m.chat_template) html += more(`${key}:tpl`, "Chat template", `<pre>${esc(m.chat_template)}</pre>`);
-  const meta = Object.entries(m.meta || {});
-  html += more(`${key}:meta`, `All metadata (${meta.length})`, `<pre>${meta.map(([k, v]) =>
-    `${esc(k)} = ${esc(typeof v === "object" ? (v.array_len != null ? `[${v.array_len} values]` : JSON.stringify(v.array ?? v)) : v)}`).join("\n")}</pre>`);
-  return html;
-}
-
-function drawModels() {
-  if (!models) return;
-  const kinds = Object.entries(KINDS).filter(([k]) => k === "all" || models.models.some((m) => m.kind === k || (k === "other" && m.kind === "broken")));
-  paint("#kinds", kinds.map(([k, label]) => `<button type="button" data-kind="${k}" aria-pressed="${kind === k}">${label}</button>`).join(""));
-
-  const q = query.toLowerCase();
-  const shown = models.models.filter((m) =>
-    (kind === "all" || m.kind === kind || (kind === "other" && m.kind === "broken")) &&
-    (!q || [m.name, m.file, m.arch, m.quant, m.size_label, m.path].some((v) => String(v || "").toLowerCase().includes(q))));
-  const total = models.models.reduce((a, m) => a + m.size, 0);
-  $("#models-count").textContent = `${models.models.length} files · ${bytes(total)} on disk`;
-
-  // Grouped by folder, loaded ones first
-  const groups = {};
-  for (const m of shown) (groups[m.path.replace(/\/[^/]+$/, "")] ||= []).push(m);
-  // Folders with a model in use first (the llama ones), then by name
-  const inUse = (list) => list.some((m) => { const u = usage(m); return u.running.length || u.presets.length || u.units.length; });
-  const html = Object.entries(groups).sort(([a, la], [b, lb]) => inUse(lb) - inUse(la) || a.localeCompare(b)).map(([dir, list]) => {
-    list.sort((a, b) => (loadedVram(b) > 0) - (loadedVram(a) > 0) || (a.kind !== "llm") - (b.kind !== "llm") || a.name.localeCompare(b.name));
-    return `<section class="group"><h3 class="group__title">${esc(tilde(dir))}<small>${plural(list.length, "file")}</small></h3>
-      <div class="list">${list.map(modelHtml).join("")}</div></section>`;
-  }).join("");
-  paint("#models", html || `<div class="empty">No model matches.</div>`);
-}
-
-// ---------- Every GPU user ----------
-
-function drawGpuProcs() {
-  const rows = live.gpu_procs.slice(0, 14);
-  paint("#gpu-procs", `<div class="list gpu-table"><table>
-    <thead><tr><th>Process</th><th>VRAM</th><th>GTT</th><th>Unit</th><th>Command</th></tr></thead>
-    <tbody>${rows.map((p) => `<tr class="${p.llama ? "is-llama" : ""}">
-      <td>${esc(p.name)} <span class="muted">${p.pid}</span></td>
-      <td class="num">${bytes(p.vram)}</td><td class="num">${bytes(p.gtt)}</td>
-      <td class="muted">${esc((p.unit || "").replace(/\.(service|scope)$/, ""))}</td>
-      <td class="cmd" title="${esc(p.cmd)}">${esc(p.cmd)}</td></tr>`).join("")}</tbody>
-  </table>${live.gpu_procs.length > rows.length ? `<p class="hint">${live.gpu_procs.length - rows.length} more under 1 MiB…</p>` : ""}
-  <p class="hint" style="margin:6px 0 4px">From each process's DRM fdinfo: only my own processes can be read, the rest is “driver, other users” in the bar.</p></div>`);
-}
-
-// ---------- Loading ----------
-
-async function getJson(url, opts) {
-  const res = await fetch(url, opts);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
 
-async function tick() {
-  if (paused || document.hidden) return;
+function toast(text, error = false) {
+  const t = $("toast");
+  t.textContent = text;
+  t.toggleAttribute("data-error", error);
+  t.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { t.hidden = true; }, error ? 6000 : 3000);
+}
+
+async function act(path, body, done) {
   try {
-    live = await getJson("api/live");
-    const g = live.gpus[0];
-    if (g) history.push({ t: live.time, vram: pct(g.vram_used, g.vram_total), busy: g.busy });
-    if (history.length > HISTORY) history.shift();
-    drawStats();
-    drawVram();
-    drawServers();
-    drawModels(); // its "In VRAM" badges follow the servers
-    drawGpuProcs();
-    drawDownloads();
-    // Read-only visitors (through the hub, not signed in): no Add model / Rescan
-    $("#add-model").hidden = $("#rescan").hidden = !canAct();
-    if (!canAct()) $("#add-form").hidden = true;
-    $("#info").textContent = `Updated ${new Date(live.time * 1000).toLocaleTimeString()}${models ? ` · models read from ${models.roots.map(tilde).join(", ")}` : ""}`;
+    await api(path, body);
+    if (done) toast(done);
+    refresh();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function refresh() {
+  try {
+    const data = await api("api/live");
+    state.live = data;
+    state.access = data.access;
+    $("alert").hidden = true;
+    draw();
   } catch (e) {
-    $("#info").textContent = `Can't reach the server: ${e.message}`;
+    $("alert").textContent = `The monitor's server is not answering (${e.message}). Start it again from the portal.`;
+    $("alert").hidden = false;
   }
 }
 
-async function loadModels(refresh = false) {
-  $("#rescan").disabled = true;
+async function loadFiles(refreshScan = false) {
   try {
-    models = await getJson(`api/models${refresh ? "?refresh=1" : ""}`);
-    drawModels();
-    if (refresh) toast(`${plural(models.models.length, "model file")} found`);
-  } catch (e) {
-    $("#models").innerHTML = `<p class="error">Couldn't read the models: ${esc(e.message)}</p>`;
-  } finally {
-    $("#rescan").disabled = false;
+    const data = await api(`api/files${refreshScan ? "?refresh=1" : ""}`);
+    state.files = data;
+    state.access = data.access;
+    drawFiles(true);
+  } catch (e) { toast(e.message, true); }
+}
+
+// Draws a section only when what it shows changed
+function once(key, value, fn) {
+  const sig = JSON.stringify(value);
+  if (state.drawn[key] === sig) return;
+  state.drawn[key] = sig;
+  fn();
+}
+
+function draw() {
+  const l = state.live;
+  $("unload-all").hidden = !state.access.act;
+  $("add-model").hidden = !state.access.act;
+  $("rescan").hidden = !state.access.act;
+  const swap = l.swap;
+  if (!swap.running) {
+    $("alert").textContent = "llama-swap is not running: systemctl --user start llama-swap";
+    $("alert").hidden = false;
+  } else if (!swap.connected) {
+    $("alert").textContent = `Can't read llama-swap's events on ${swap.url} (${swap.error || "no answer"}).`;
+    $("alert").hidden = false;
   }
+  drawBay();
+  drawModels();
+  once("requests", swap.activity, drawRequests);
+  once("outside", [l.outside.map((p) => [p.pid, Math.round(p.vram / 2 ** 24), p.props]), l.units], drawOutside);
+  once("gpu", l.gpu_procs.map((p) => [p.pid, Math.round(p.vram / 2 ** 22), p.role]), drawGpuProcs);
+  once("downloads", l.downloads, drawDownloads);
+  if (state.files) drawFiles();
+  $("info").textContent = `Updated ${new Date(l.time * 1000).toLocaleTimeString()}`;
+}
+
+// ---------- The GPU bay ----------
+
+function holders() {
+  const l = state.live;
+  const g = l.gpus[0];
+  const segs = [];
+  let accounted = 0;
+  for (const m of l.swap.models) {
+    if (m.state === "stopped") continue;
+    const vram = m.process?.vram || 0;
+    accounted += vram;
+    segs.push({ role: m.kind === "image" ? "image" : "text", name: m.name, vram, loading: m.state === "starting" });
+  }
+  for (const p of l.outside) {
+    if (!p.vram) continue;
+    accounted += p.vram;
+    segs.push({ role: "outside", name: p.unit ? p.unit.replace(/\.service$/, "") : `${p.name} :${p.port ?? "?"}`, vram: p.vram });
+  }
+  const desktop = l.gpu_procs.filter((p) => p.role === "other");
+  const desk = desktop.reduce((s, p) => s + p.vram, 0);
+  accounted += desk;
+  if (desk) segs.push({ role: "desktop", name: "Desktop and apps", vram: desk, title: desktop.slice(0, 8).map((p) => `${p.name} ${bytes(p.vram)}`).join("\n") });
+  const driver = (g?.vram_used || 0) - accounted;
+  if (driver > 64 * 2 ** 20) segs.push({ role: "driver", name: "Driver, other users", vram: driver });
+  return segs;
+}
+
+function drawBay() {
+  const l = state.live;
+  const g = l.gpus[0];
+  const swap = l.swap;
+  const loaded = swap.models.filter((m) => m.state !== "stopped");
+  const sig = {
+    g: g && [Math.round(g.vram_used / 2 ** 24), g.busy, Math.round(g.power || 0), Math.round(Object.values(g.temps || {})[0] || 0)],
+    loaded: loaded.map((m) => [m.id, m.state, m.in_use, Math.round(m.process?.vram / 2 ** 24 || 0), m.unload_at && Math.round((m.unload_at - l.time) / 30)]),
+    q: swap.inflight.map((r) => [r.id, r.phase, Math.round(r.elapsed || 0)]),
+    o: l.outside.map((p) => [p.pid, Math.round(p.vram / 2 ** 24)]),
+    ram: Math.round((l.ram.total - l.ram.available) / 2 ** 26), act: state.access.act,
+  };
+  once("bay", sig, () => {
+    if (!g) { $("bay").innerHTML = `<p class="now__empty">No AMD GPU found in /sys/class/drm.</p>`; return; }
+    const total = g.vram_total;
+    const segs = holders();
+    const bar = segs.map((s) => {
+      const pct = (s.vram / total) * 100;
+      const label = pct > 9 ? `<b>${esc(s.name)}</b><small>${gib(s.vram)} GiB</small>` : "";
+      return `<div class="seg${s.loading ? " loading" : ""}" data-role="${s.role}" style="flex:0 0 ${pct.toFixed(2)}%" title="${esc(`${s.name}: ${bytes(s.vram)}${s.title ? `\n${s.title}` : ""}`)}">${label}</div>`;
+    }).join("");
+    const roles = [...new Set(segs.map((s) => s.role))];
+    const names = { text: "Text model", image: "Image model", outside: "Outside llama-swap", desktop: "Desktop and apps", driver: "Driver, other users" };
+    const legend = roles.map((r) => `<span data-role="${r}"><i></i>${names[r]}</span>`).join("") + `<span>Free: ${gib(total - g.vram_used)} GiB</span>`;
+
+    let now;
+    if (!loaded.length) {
+      now = `<div class="now"><div><div class="now__name">Nothing loaded</div><div class="now__line">The next request loads its model.</div></div></div>`;
+    } else {
+      now = loaded.map((m) => {
+        const users = swap.inflight.filter((r) => r.model === m.id).map((r) => r.client);
+        let line;
+        if (m.state === "starting") line = "Loading…";
+        else if (m.state === "stopping") line = "Unloading…";
+        else if (users.length) line = `In use by ${[...new Set(users)].join(", ")}`;
+        else if (m.unload_at) line = `Idle, unloads in ${duration(m.unload_at - l.time)}`;
+        else line = m.state;
+        const since = m.ready_since ? `Loaded ${ago(m.ready_since)}. ` : "";
+        const btn = state.access.act ? `<button class="btn btn-danger btn-small" data-unload="${esc(m.id)}">Unload</button>` : "";
+        return `<div class="now"><div><div class="now__name">${esc(m.name)}<small>${m.kind === "image" ? "image model" : "text model"}</small></div>
+          <div class="now__line">${esc(since)}${esc(line)}</div></div>${btn}</div>`;
+      }).join("");
+    }
+
+    const queue = swap.inflight.length ? `<ul class="queue">${swap.inflight.map((r) => {
+      const phase = { answering: "answering", running: "working", waiting: "waiting for the GPU" }[r.phase] || r.phase;
+      const model = swap.models.find((m) => m.id === r.model)?.name || r.model;
+      const cancel = state.access.act ? `<button class="btn btn-ghost btn-small" data-cancel="${esc(r.id)}" title="Cut this request">Cancel</button>` : "<span></span>";
+      return `<li><span class="who">${esc(r.client)}</span><span class="what">${esc(action(r.path))} with ${esc(model)}, ${esc(phase)}</span><span class="time">${duration(r.elapsed)}</span>${cancel}</li>`;
+    }).join("")}</ul>` : "";
+
+    const temp = g.temps && (g.temps.junction ?? g.temps.edge ?? Object.values(g.temps)[0]);
+    const vitals = [
+      g.busy != null && `GPU <b>${g.busy} %</b>`,
+      temp != null && `<b>${Math.round(temp)} °C</b>`,
+      g.power != null && `<b>${Math.round(g.power)} W</b>${g.power_cap ? ` of ${Math.round(g.power_cap)}` : ""}`,
+      g.gtt_used != null && `Shared memory <b>${gib(g.gtt_used)}</b> GiB`,
+      l.ram.total && `RAM <b>${gib(l.ram.total - l.ram.available)}</b> of ${gib(l.ram.total)} GiB`,
+    ].filter(Boolean).map((v) => `<span>${v}</span>`).join("");
+
+    $("bay").innerHTML = `
+      <div class="bay__top"><span class="bay__gpu">${esc(g.name || g.card)}</span>
+        <span class="bay__total"><b>${gib(g.vram_used)}</b> of ${gib(total)} GiB used</span></div>
+      <div class="bar" role="img" aria-label="${esc(segs.map((s) => `${s.name} ${gib(s.vram)} GiB`).join(", "))}">${bar}</div>
+      <div class="legend">${legend}</div>
+      ${now}${queue}
+      <div class="vitals">${vitals}</div>`;
+  });
+}
+
+// ---------- llama-swap's models ----------
+
+const STATE_TEXT = { ready: "Loaded", starting: "Loading", stopping: "Unloading", stopped: "Not loaded", shutdown: "Shut down" };
+
+function fileSize(path) {
+  const f = state.files?.files.find((f) => f.path === path || f.links.includes(path));
+  return f?.size;
+}
+
+function drawModels() {
+  const l = state.live;
+  const kinds = [["all", "All"], ["text", "Text"], ["image", "Image"]];
+  once("model-kinds", state.modelKind, () => {
+    $("model-kinds").innerHTML = kinds.map(([k, t]) => `<button type="button" data-kind="${k}" aria-pressed="${state.modelKind === k}">${t}</button>`).join("");
+  });
+  const order = { ready: 0, starting: 0, stopping: 1, stopped: 2 };
+  const models = l.swap.models.filter((m) => state.modelKind === "all" || m.kind === state.modelKind)
+    .sort((a, b) => (order[a.state] ?? 3) - (order[b.state] ?? 3) || a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
+  $("models-count").textContent = `${l.swap.models.filter((m) => m.state !== "stopped").length} loaded of ${l.swap.models.length}`;
+  const sig = [models.map((m) => [m.id, m.state, m.in_use, Math.round(m.process?.vram / 2 ** 24 || 0), m.process?.cpu > 5]),
+    [...state.open].filter((k) => k.startsWith("m:")), state.logs, !!state.files, state.access.act];
+  once("models", sig, () => {
+    if (!models.length) {
+      $("models").innerHTML = `<p class="empty">${l.swap.running ? "No model of this kind in llama-swap's config (llm.nix in ~/dotfiles)." : "llama-swap is not running."}</p>`;
+      return;
+    }
+    $("models").innerHTML = models.map((m) => {
+      const key = `m:${m.id}`;
+      const open = state.open.has(key);
+      const disk = m.files.reduce((s, f) => s + (fileSize(f) || 0), 0);
+      const dot = m.in_use ? "busy" : m.state;
+      const side = m.process ? `${gib(m.process.vram)} GiB in VRAM` : disk ? `${gib(disk)} GiB on disk` : "";
+      const btn = !state.access.act ? "" : m.state === "stopped"
+        ? `<button class="btn btn-small" data-load="${esc(m.id)}">Load</button>`
+        : `<button class="btn btn-small" data-unload="${esc(m.id)}">Unload</button>`;
+      let body = "";
+      if (open) {
+        const p = m.process;
+        body = `<div class="row__body">
+          ${facts([
+            ["State", esc(m.in_use ? "Answering a request" : STATE_TEXT[m.state] || m.state)],
+            ["Loaded", m.ready_since && esc(ago(m.ready_since))],
+            ["Last request", m.last_use && esc(ago(m.last_use))],
+            ["Unloads after", m.ttl ? esc(`${duration(m.ttl)} idle`) : "never"],
+            ["VRAM", p && esc(bytes(p.vram))],
+            ["RAM", p && esc(bytes(p.rss))],
+            ["CPU", p?.cpu != null && esc(`${p.cpu} %`)],
+            ["Process", p && esc(`pid ${p.pid}, port ${p.port ?? "?"}`)],
+          ])}
+          <h3>Files</h3>
+          <ul class="paths">${m.files.map((f) => `<li><code>${esc(home(f))}</code> <span class="muted">${fileSize(f) ? esc(bytes(fileSize(f))) : ""}</span></li>`).join("") || "<li>?</li>"}</ul>
+          ${m.argv.length ? `<h3>Command</h3><code class="cmd">${esc(home(m.argv.join(" ")))}</code>` : ""}
+          ${state.access.full ? `<h3>Log</h3>${state.logs[m.id] != null
+            ? `<pre class="log">${esc(state.logs[m.id] || "(empty: the model hasn't run since llama-swap started)")}</pre>
+               <button class="btn btn-small" data-log="${esc(m.id)}" style="margin-top:6px">Read again</button>`
+            : `<button class="btn btn-small" data-log="${esc(m.id)}">Show the log</button>`}` : ""}
+        </div>`;
+      }
+      return `<div class="row">
+        <div class="row__head"><span class="dot" data-state="${dot}" title="${esc(STATE_TEXT[m.state] || m.state)}"></span>
+          <button class="row__title" type="button" data-toggle="${esc(key)}" aria-expanded="${open}">
+            <b>${esc(m.name)}</b> ${tag(m.kind === "image" ? "image" : "text", m.kind === "image" ? "sky" : "violet")}
+            <small>${esc(m.id)}</small></button>
+          <span class="row__side">${esc(STATE_TEXT[m.state] || m.state)}${side ? `<br>${esc(side)}` : ""}</span>
+          <span class="row__actions">${btn}</span></div>${body}</div>`;
+    }).join("");
+    for (const pre of $("models").querySelectorAll("pre.log")) pre.scrollTop = pre.scrollHeight;
+  });
+}
+
+// ---------- Last requests ----------
+
+function drawRequests() {
+  const rows = state.live.swap.activity;
+  if (!rows.length) { $("requests").innerHTML = `<p class="empty">No request since llama-swap started.</p>`; return; }
+  const name = (id) => state.live.swap.models.find((m) => m.id === id)?.name || id;
+  $("requests").innerHTML = `<table class="list"><thead><tr><th>When</th><th>Model</th><th>What</th>
+    <th class="num">Took</th><th class="num">Tokens out</th><th class="num">Speed</th></tr></thead><tbody>
+    ${rows.map((a) => {
+      const ok = a.status >= 200 && a.status < 300;
+      const t = a.tokens || {};
+      return `<tr><td>${esc(a.time ? new Date(a.time * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "?")}</td>
+        <td>${esc(name(a.model))}</td>
+        <td>${esc(action(a.path))}${ok ? "" : ` ${tag(a.status === 502 ? "cut" : `error ${a.status}`, "rose")}`}</td>
+        <td class="num">${esc(duration((a.duration || 0) / 1000))}</td>
+        <td class="num">${t.output_tokens > 0 ? esc(t.output_tokens) : ""}</td>
+        <td class="num">${t.tokens_per_second > 0 ? esc(`${t.tokens_per_second.toFixed(0)} tok/s`) : ""}</td></tr>`;
+    }).join("")}</tbody></table>`;
+}
+
+// ---------- Files ----------
+
+const FILE_KINDS = [
+  ["all", "All"], ["llm", "Language"], ["mmproj", "Vision"], ["diffusion", "Diffusion"], ["checkpoint", "Checkpoint"],
+  ["encoder", "Text encoder"], ["vae", "VAE"], ["lora", "LoRA"], ["upscaler", "Upscaler"], ["other", "Other"],
+];
+const KIND_LABEL = Object.fromEntries(FILE_KINDS);
+const ADD_KINDS = [["llm", "Language model (.gguf)"], ["lora", "LoRA"], ["checkpoint", "Checkpoint (SD, SDXL…)"],
+  ["diffusion", "Diffusion model"], ["encoder", "Text encoder"], ["vae", "VAE"], ["upscaler", "Upscaler"]];
+const ADD_FOLDER = { lora: "loras", checkpoint: "checkpoints", diffusion: "diffusion_models", encoder: "text_encoders", vae: "vae", upscaler: "upscale_models" };
+
+function usedBy(f) {
+  const l = state.live;
+  if (!l) return [];
+  const same = (p) => p === f.path || f.links.includes(p);
+  const out = [];
+  for (const m of l.swap.models) if (m.files.some(same)) out.push({ text: m.id, tone: m.state === "stopped" ? "" : "emerald" });
+  for (const u of l.units) if ((u.files || []).some(same)) out.push({ text: u.unit.replace(/\.service$/, ""), tone: u.state === "active" ? "amber" : "" });
+  return out;
+}
+
+function drawFiles(force = false) {
+  const data = state.files;
+  const present = new Set(data.files.map((f) => f.kind));
+  once("file-kinds", [state.fileKind, [...present]], () => {
+    $("file-kinds").innerHTML = FILE_KINDS.filter(([k]) => k === "all" || present.has(k))
+      .map(([k, t]) => `<button type="button" data-fkind="${k}" aria-pressed="${state.fileKind === k}">${t}</button>`).join("");
+  });
+  const q = state.search.trim().toLowerCase();
+  const order = Object.fromEntries(FILE_KINDS.map(([k], i) => [k, i]));
+  const files = data.files.filter((f) => (state.fileKind === "all" || f.kind === state.fileKind)
+    && (!q || [f.name, f.file, f.family, f.quant, f.arch, KIND_LABEL[f.kind]].some((v) => v && String(v).toLowerCase().includes(q))))
+    .sort((a, b) => (order[a.kind] ?? 99) - (order[b.kind] ?? 99) || a.name.localeCompare(b.name));
+  const total = data.files.reduce((s, f) => s + f.size, 0);
+  $("files-count").textContent = `${data.files.length} files, ${gib(total)} GiB`;
+  const sig = [force && Date.now(), files.map((f) => f.path), q, [...state.open].filter((k) => k.startsWith("f:")),
+    data.files.map(usedBy).flat().map((u) => u.text + u.tone)];
+  once("files", sig, () => {
+    if (!files.length) {
+      $("files").innerHTML = `<p class="empty">${data.files.length ? "No file matches." : `No model file yet. Add one, or put .gguf files under ${esc(home(data.roots.llm[0]))}.`}</p>`;
+      return;
+    }
+    $("files").innerHTML = files.map((f) => {
+      const key = `f:${f.path}`;
+      const open = state.open.has(key);
+      const tags = [tag(KIND_LABEL[f.kind] || f.kind, f.kind === "lora" ? "amber" : "")];
+      if (f.family) tags.push(tag(f.family, "sky"));
+      if (f.quant) tags.push(tag(f.quant));
+      if (f.broken) tags.push(tag("unreadable", "rose"));
+      const used = usedBy(f).map((u) => tag(u.text, u.tone)).join("");
+      return `<div class="row">
+        <div class="row__head"><span></span>
+          <button class="row__title" type="button" data-toggle="${esc(key)}" aria-expanded="${open}">
+            <b>${esc(f.name)}</b> ${tags.join("")}<small>${esc(f.file)}</small></button>
+          <span class="row__side">${esc(bytes(f.size))}${f.params ? `<br>${esc(count(f.params))} params` : ""}</span>
+          <span class="row__actions">${used}</span></div>
+        ${open ? fileBody(f) : ""}</div>`;
+    }).join("");
+  });
+}
+
+function fileBody(f) {
+  if (f.broken) return `<div class="row__body"><p>Can't read this file: ${esc(f.broken)}</p><code>${esc(home(f.path))}</code></div>`;
+  const pairs = [
+    ["Format", esc(f.format)],
+    ["Architecture", f.arch && f.arch !== "?" && esc(f.arch)],
+    ["Size label", f.size_label && esc(f.size_label)],
+    ["Parameters", f.params && esc(count(f.params))],
+    ["Context", f.context_length && esc(Number(f.context_length).toLocaleString())],
+    ["Layers", f.layers && esc(f.layers)],
+    ["Experts", f.experts && esc(`${f.experts_used ?? "?"} of ${f.experts} used`)],
+    ["Vocabulary", f.vocab && esc(Number(f.vocab).toLocaleString())],
+    ["Chat template", f.chat_template && esc([f.tools && "tools", f.thinking && "thinking"].filter(Boolean).join(", ") || "yes")],
+    ["Base model", f.base_model && esc(f.base_model)],
+    ["License", f.license && esc(f.license)],
+    ["Author", f.author && esc(f.author)],
+    ["Tensors", f.tensors && esc(f.tensors)],
+    ["Changed", esc(new Date(f.mtime * 1000).toLocaleDateString())],
+  ];
+  for (const [k, v] of Object.entries(f.details || {})) pairs.push([k, esc(v)]);
+  const types = Object.entries(f.tensor_types || {});
+  const totalT = types.reduce((s, [, n]) => s + n, 0) || 1;
+  const meta = Object.entries(f.meta || {});
+  const shown = (v) => typeof v === "object" ? (v.array_len != null ? `[${v.array_len} items]` : JSON.stringify(v.array ?? v).slice(0, 300)) : String(v).slice(0, 600);
+  return `<div class="row__body">
+    ${facts(pairs)}
+    ${types.length ? `<h3>Weights by type</h3><p style="margin:0">${types.map(([t, n]) => tag(`${t} ${Math.round((n / totalT) * 100)} %`)).join("")}</p>` : ""}
+    <h3>Where</h3><ul class="paths"><li><code>${esc(home(f.path))}</code></li>${f.links.map((p) => `<li><code>${esc(home(p))}</code> (link)</li>`).join("")}</ul>
+    ${f.repo ? `<p><a href="${esc(f.repo)}" rel="noreferrer noopener" target="_blank">Source repository</a></p>` : ""}
+    ${f.chat_template ? `<details class="more"><summary>Chat template</summary><pre class="log">${esc(f.chat_template)}</pre></details>` : ""}
+    ${meta.length ? `<details class="more"><summary>All metadata (${meta.length})</summary><table class="meta">${meta.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(shown(v))}</td></tr>`).join("")}</table></details>` : ""}
+  </div>`;
+}
+
+// ---------- Downloads ----------
+
+function drawDownloads() {
+  const items = state.live.downloads || [];
+  $("downloads").innerHTML = items.length ? `<div class="rows" style="margin-bottom:10px">${items.map((d) => {
+    const pct = d.total ? (d.done / d.total) * 100 : 0;
+    const what = { waiting: "Starting…", downloading: `${bytes(d.done)} of ${d.total ? bytes(d.total) : "?"}${d.speed ? `, ${bytes(d.speed)}/s` : ""}${d.speed && d.total ? `, ${duration((d.total - d.done) / d.speed)} left` : ""}`,
+      done: "Done", failed: `Failed: ${d.error}`, cancelled: "Stopped (give the same link again to resume)" }[d.state];
+    const btn = ["waiting", "downloading"].includes(d.state) ? "Stop" : "Clear";
+    return `<div class="row"><div class="row__head"><span class="dot" data-state="${d.state === "done" ? "ready" : d.state === "failed" ? "failed" : "starting"}"></span>
+      <div class="row__title"><b>${esc(d.file)}</b><small>${esc(what)}</small>
+      ${d.state === "downloading" ? `<div class="progress"><div style="width:${pct.toFixed(1)}%"></div></div>` : ""}</div>
+      <span class="row__side">${esc(home(d.folder))}</span>
+      <span class="row__actions"><button class="btn btn-small" data-dl="${d.id}">${btn}</button></span></div></div>`;
+  }).join("")}</div>` : "";
+  if (items.some((d) => d.state === "done") && !drawDownloads.rescanned) { drawDownloads.rescanned = true; loadFiles(); }
+  if (!items.some((d) => d.state === "done")) drawDownloads.rescanned = false;
+}
+
+function updateAddDest() {
+  const k = $("add-kind").value;
+  const r = state.files?.roots;
+  if (!r) return;
+  const folder = k === "llm" ? r.llm_downloads : `${r.image}/${ADD_FOLDER[k]}`;
+  $("add-dest").textContent = `Saved in ${home(folder)}. A Hugging Face file link (its page or its download link) to a .gguf or .safetensors file. A split GGUF (-00001-of-00003) brings all its parts; a stopped download resumes when the link is given again.`;
+}
+
+// ---------- Outside llama-swap ----------
+
+function drawOutside() {
+  const l = state.live;
+  const rows = [];
+  const running = new Set();
+  for (const p of l.outside) {
+    if (p.unit) running.add(p.unit);
+    const extra = p.props ? `${p.props.n_ctx ? `${Number(p.props.n_ctx).toLocaleString()} context` : ""}${p.props.sleeping ? ", sleeping" : ""}` : p.api_error ? "API not answering" : "";
+    rows.push(`<div class="row"><div class="row__head"><span class="dot" data-state="ready"></span>
+      <div class="row__title"><b>${esc(p.unit ? p.unit.replace(/\.service$/, "") : p.name)}</b> ${tag(p.name)}
+      <small>${esc(p.files.map((f) => f.split("/").pop()).join(", ") || home(p.argv.join(" ")))}</small></div>
+      <span class="row__side">${esc(`${gib(p.vram)} GiB VRAM, port ${p.port ?? "?"}`)}${extra ? `<br>${esc(extra)}` : ""}</span><span></span></div></div>`);
+  }
+  for (const u of l.units) {
+    if (running.has(u.unit)) continue;
+    rows.push(`<div class="row"><div class="row__head"><span class="dot" data-state="${u.state === "active" ? "ready" : u.state === "failed" ? "failed" : "stopped"}"></span>
+      <div class="row__title"><b>${esc(u.unit.replace(/\.service$/, ""))}</b> ${tag(u.state === "active" ? "running" : u.state || "?", u.state === "failed" ? "rose" : "")}
+      <small>${esc(u.description || "")}${u.files?.length ? ` (${esc(u.files.map((f) => f.split("/").pop()).join(", "))})` : ""}</small></div>
+      <span class="row__side"></span><span></span></div></div>`);
+  }
+  $("outside").innerHTML = rows.join("") || `<p class="empty">Nothing: every model goes through llama-swap.</p>`;
+}
+
+function drawGpuProcs() {
+  const procs = state.live.gpu_procs;
+  const role = (p) => p.role === "swap" ? tag(`llama-swap: ${p.model}`, "violet") : p.role === "outside" ? tag("outside llama-swap", "amber") : "";
+  $("gpu-procs").innerHTML = `<table class="list"><thead><tr><th>Process</th><th></th><th class="num">VRAM</th><th class="num">Shared</th></tr></thead><tbody>
+    ${procs.map((p) => `<tr><td title="${esc(p.cmd || "")}">${esc(p.name)} <span class="mono" style="color:var(--muted)">${esc(p.pid)}</span></td><td>${role(p)}</td>
+      <td class="num">${esc(bytes(p.vram))}</td><td class="num">${p.gtt ? esc(bytes(p.gtt)) : ""}</td></tr>`).join("")}</tbody></table>`;
 }
 
 // ---------- Events ----------
 
-// Open / close: remember it, and draw a model's details when it opens
-document.addEventListener("toggle", (e) => {
-  const el = e.target;
-  const key = el.dataset?.key;
-  // Rows drawn already open fire "toggle" too: only act on a real change
-  if (!el.matches?.("details") || !key || el.open === open.has(key)) return;
-  if (el.open) open.add(key); else open.delete(key);
-  if (key.startsWith("model:") && el.matches(".repo")) { drawn["#models"] = null; drawModels(); }
-}, true);
-
 document.addEventListener("click", async (e) => {
-  const btn = e.target.closest("[data-router]");
-  if (!btn) return;
-  e.preventDefault();
-  btn.disabled = true;
-  const { action, model } = btn.dataset;
-  try {
-    await getJson("api/router", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action, model, port: Number(btn.dataset.router) }),
-    });
-    toast(action === "load" ? `Loading ${model}…` : `Unloaded ${model}`);
-  } catch (err) {
-    toast(`${action === "load" ? "Load" : "Unload"} failed: ${err.message}`);
-  }
-  tick();
-});
-
-// A router's --fit-target: Apply sends the field, Default removes it from the preset
-async function setFit(form, mib) {
-  const port = Number(form.dataset.fit);
-  form.querySelectorAll("button").forEach((b) => (b.disabled = true));
-  try {
-    const res = await getJson("api/router/fit-target", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ port, mib }),
-    });
-    const what = mib == null ? "back to the default (1024 MiB)" : `${mib} MiB`;
-    toast(`fit-target ${what}${res.reloaded?.length ? `: reloading ${res.reloaded.join(", ")}…` : ""}`);
-  } catch (err) {
-    toast(`fit-target failed: ${err.message}`);
-  }
-  document.activeElement?.blur();
-  tick();
-}
-
-document.addEventListener("submit", (e) => {
-  const form = e.target.closest("[data-fit]");
-  if (!form) return;
-  e.preventDefault();
-  const mib = Number(form.querySelector("input").value);
-  if (!Number.isInteger(mib) || mib < 0) return toast("fit-target is a whole number of MiB");
-  setFit(form, mib);
-});
-
-document.addEventListener("click", (e) => {
-  const btn = e.target.closest("[data-fit-reset]");
-  if (btn) setFit(btn.closest("[data-fit]"), null);
-});
-
-// ---------- Add model ----------
-
-const finished = new Set(); // downloads already seen done: the models are rescanned once each
-
-function drawDownloads() {
-  $("#add-dest").textContent = live.download_folder ? `into ${tilde(live.download_folder)}` : "";
-  const list = live.downloads || [];
-  if (list.some((d) => d.state === "done" && !finished.has(d.id))) {
-    list.filter((d) => d.state === "done").forEach((d) => finished.add(d.id));
-    loadModels();
-  }
-  paint("#downloads", list.length ? `<div class="downloads">${list.map((d) => {
-    const p = d.total ? Math.min(100, (100 * d.done) / d.total) : null;
-    const tone = { done: "emerald", failed: "rose", cancelled: "slate" }[d.state] || "sky";
-    const parts = d.files.length > 1 ? ` <span class="muted">part ${d.files.indexOf(d.file) + 1} of ${d.files.length}</span>` : "";
-    const left = d.speed && d.total ? ` · ${Math.ceil((d.total - d.done) / d.speed / 60)} min left` : "";
-    const info = {
-      waiting: "Starting…",
-      downloading: `${bytes(d.done)}${d.total ? ` of ${bytes(d.total)}` : ""}${d.speed ? ` · ${bytes(d.speed)}/s` : ""}${left}`,
-      done: `Done · ${bytes(d.done)}`,
-      failed: d.error || "Failed",
-      cancelled: "Stopped: give the link again to resume",
-    }[d.state];
-    const active = d.state === "waiting" || d.state === "downloading";
-    return `<div class="download" data-tone="${tone}">
-      <div class="download__head"><code>${esc(d.file)}</code>${parts}
-        ${canAct() ? `<button class="btn btn-small ${active ? "" : "btn-ghost"}" type="button" data-cancel="${d.id}">${active ? "Stop" : "Clear"}</button>` : ""}</div>
-      <div class="download__bar"><span style="width:${p ?? (d.state === "done" ? 100 : 0)}%"></span></div>
-      <p class="${d.state === "failed" ? "error" : "hint"}">${esc(info)}${p != null && active ? ` · ${Math.floor(p)}%` : ""}</p>
-    </div>`;
-  }).join("")}</div>` : "");
-}
-
-$("#add-model").addEventListener("click", () => {
-  const form = $("#add-form");
-  form.hidden = !form.hidden;
-  $("#add-model").setAttribute("aria-expanded", String(!form.hidden));
-  if (!form.hidden) $("#add-url").focus();
-});
-
-$("#add-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const btn = e.submitter;
-  btn.disabled = true;
-  try {
-    await getJson("api/download", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: $("#add-url").value }),
-    });
-    $("#add-url").value = "";
-    toast("Download started");
-  } catch (err) {
-    toast(`Can't download: ${err.message}`);
-  }
-  btn.disabled = false;
-  tick();
-});
-
-document.addEventListener("click", async (e) => {
-  const btn = e.target.closest("[data-cancel]");
-  if (!btn) return;
-  btn.disabled = true;
-  try {
-    await getJson("api/download", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cancel: Number(btn.dataset.cancel) }),
-    });
-  } catch (err) {
-    toast(err.message);
-  }
-  tick();
-});
-
-$("#kinds").addEventListener("click", (e) => {
-  const b = e.target.closest("[data-kind]");
+  const b = e.target.closest("button");
   if (!b) return;
-  kind = b.dataset.kind;
-  try { localStorage.setItem("llama-monitor-kind", kind); } catch {}
-  drawModels();
+  const d = b.dataset;
+  if (d.toggle) {
+    state.open.has(d.toggle) ? state.open.delete(d.toggle) : state.open.add(d.toggle);
+    state.drawn.models = state.drawn.files = null;
+    draw();
+  } else if (d.load) {
+    b.disabled = true;
+    act("api/model", { action: "load", model: d.load }, "Loading… (another loaded model is unloaded first)");
+  } else if (d.unload) {
+    b.disabled = true;
+    act("api/model", { action: "unload", model: d.unload }, "Unloaded");
+  } else if (d.cancel) {
+    b.disabled = true;
+    act("api/request/cancel", { id: d.cancel }, "Request cut");
+  } else if (d.log) {
+    b.disabled = true;
+    try { state.logs[d.log] = (await api(`api/log?model=${encodeURIComponent(d.log)}`)).log; } catch (err) { toast(err.message, true); }
+    state.drawn.models = null;
+    draw();
+  } else if (d.kind) {
+    state.modelKind = d.kind;
+    draw();
+  } else if (d.fkind) {
+    state.fileKind = d.fkind;
+    drawFiles();
+  } else if (d.dl) {
+    act("api/download", { cancel: Number(d.dl) });
+  }
 });
 
-$("#search").addEventListener("input", (e) => { query = e.target.value; drawModels(); });
-$("#rescan").addEventListener("click", () => loadModels(true));
-
-$("#pause").addEventListener("click", () => {
-  paused = !paused;
-  $("#pause").setAttribute("aria-pressed", paused);
-  $("#pause-label").textContent = paused ? "Paused" : "Live";
-  if (!paused) tick();
+$("unload-all").addEventListener("click", () => act("api/unload-all", {}, "Every model unloaded"));
+$("rescan").addEventListener("click", () => loadFiles(true));
+$("search").addEventListener("input", (e) => { state.search = e.target.value; drawFiles(); });
+$("add-model").addEventListener("click", () => {
+  const form = $("add-form");
+  form.hidden = !form.hidden;
+  $("add-model").setAttribute("aria-expanded", String(!form.hidden));
+  if (!form.hidden) { updateAddDest(); $("add-url").focus(); }
 });
-document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
-
-const root = document.documentElement;
-const themeBtn = $("#theme-toggle");
-const paintTheme = () => (themeBtn.textContent = root.dataset.theme === "dark" ? "☀ Light" : "☾ Dark");
-themeBtn.addEventListener("click", () => {
-  root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
-  try { localStorage.setItem("theme", root.dataset.theme); } catch {}
-  paintTheme();
+$("add-kind").innerHTML = ADD_KINDS.map(([k, t]) => `<option value="${k}">${esc(t)}</option>`).join("");
+$("add-kind").addEventListener("change", updateAddDest);
+$("add-url").addEventListener("input", () => {
+  // A .safetensors link is never a language model here: suggest LoRA
+  if (/\.safetensors(\?|$)/i.test($("add-url").value) && $("add-kind").value === "llm") { $("add-kind").value = "lora"; updateAddDest(); }
 });
-paintTheme();
+$("add-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("api/download", { url: $("add-url").value, kind: $("add-kind").value });
+    $("add-url").value = "";
+    toast("Download started");
+    refresh();
+  } catch (err) { toast(err.message, true); }
+});
 
-try { kind = localStorage.getItem("llama-monitor-kind") || "all"; } catch {}
-loadModels().then(tick);
-setInterval(tick, LIVE_EVERY);
-setInterval(() => { if (!paused && !document.hidden) loadModels(); }, MODELS_EVERY);
+$("theme-toggle").addEventListener("click", () => {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("theme", next); } catch {}
+});
+$("pause").addEventListener("click", () => {
+  state.paused = !state.paused;
+  $("pause").setAttribute("aria-pressed", String(state.paused));
+  $("pause-label").textContent = state.paused ? "Paused" : "Live";
+  if (!state.paused) refresh();
+});
+
+refresh();
+loadFiles();
+setInterval(() => { if (!state.paused && !document.hidden) refresh(); }, 2000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !state.paused) refresh(); });
