@@ -43,7 +43,7 @@ PAGE = os.sysconf("SC_PAGE_SIZE")
 TICKS = os.sysconf("SC_CLK_TCK")
 
 LLM_ROOTS = [HOME / "dev/ai"]                        # .gguf files, anywhere below
-IMAGE_ROOT = HOME / "dev/ai/comfyui/models"          # image models, ComfyUI's folder layout
+IMAGE_ROOT = HOME / "dev/ai/image-models"            # image models, one folder per kind
 LLM_DOWNLOADS = HOME / "dev/ai/llama/models"
 # Image folders: folder name -> kind shown on the page (and where a download of that kind goes)
 IMAGE_KINDS = {"checkpoints": "checkpoint", "diffusion_models": "diffusion", "unet": "diffusion",
