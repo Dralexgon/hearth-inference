@@ -367,12 +367,26 @@ footer {
 .mix { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: var(--raised); margin-bottom: 6px; }
 .mix span { height: 100%; }
 
+.fit-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; font-size: 0.85rem; }
+.field {
+  display: flex; align-items: center; gap: 6px; padding: 0 10px 0 0;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--muted);
+  transition: all 200ms var(--ease-smooth);
+}
+.field:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent); }
+.field input { width: 7ch; padding: 5px 0 5px 10px; border: 0; background: none; outline: none; color: var(--fg); font-variant-numeric: tabular-nums; }
+
 .router-models { display: grid; gap: 6px; }
 .router-model {
   display: grid; grid-template-columns: 8px minmax(0, 1fr) auto auto; gap: 10px; align-items: center;
   padding: 6px 10px; border-radius: 8px; background: var(--raised); font-size: 0.85rem;
 }
 .router-model code { font-family: var(--mono); font-size: 0.8rem; }
+/* On the router's row (in its <summary>): under its name, across the row */
+.router-models--head { grid-column: 2 / -1; cursor: default; }
+.router-models--head .btn-small { border: 1px solid var(--line); background: var(--surface); }
+.router-models--head .btn-small:hover { background: var(--line); }
+.repo__head:hover .router-model, .repo[open] .router-models--head .router-model { background: var(--surface); }
 
 .slots { display: flex; flex-wrap: wrap; gap: 6px; }
 .slot {

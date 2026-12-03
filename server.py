@@ -434,10 +434,26 @@ def parse_args(argv):
     return opts
 
 
+# The router's API key (~/dev/ai/llama-funnel/key.sh, for its public Funnel): without it, a
+# router with --api-key-file refuses /models/load and /models/unload. Read on every call, so a
+# new key works at once. Servers without a key ignore the header.
+API_KEY_FILE = Path(os.environ.get("LLAMA_API_KEY_FILE", "~/dev/ai/llama-funnel/api-key")).expanduser()
+
+
+def api_key():
+    try:
+        return API_KEY_FILE.read_text().strip() or None
+    except OSError:
+        return None
+
+
 def http_json(port, path, timeout=1.5, body=None):
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    if key := api_key():
+        headers["Authorization"] = f"Bearer {key}"
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
                                  data=json.dumps(body).encode() if body is not None else None,
-                                 headers={"Content-Type": "application/json"} if body is not None else {})
+                                 headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as res:
         return json.loads(res.read() or b"null")
 
@@ -463,6 +479,45 @@ def read_preset(path):
     except (OSError, configparser.Error):
         return None
     return {s: dict(cp[s]) for s in cp.sections() if s != "__top__" or cp[s]}
+
+
+def set_preset_key(path, section, key, value):
+    """Sets `key = value` in [section] of a preset INI (value None removes it), keeping every
+    other line as it is. A preset in the Nix store is read-only: this raises OSError."""
+    path = Path(path)
+    if str(path.resolve()).startswith("/nix/store/"):
+        raise OSError(30, "read-only (in the Nix store)")
+    lines = path.read_text().splitlines()
+    header = f"[{section}]"
+    start = next((i for i, l in enumerate(lines) if l.strip() == header), None)
+    if start is None:
+        lines[:0] = [header, ""]
+        start = 0
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].strip().startswith("[")), len(lines))
+    lines[start + 1:end] = [l for l in lines[start + 1:end] if l.split("=", 1)[0].strip() != key]
+    if value is not None:
+        lines.insert(start + 1, f"{key} = {value}")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+
+
+def reload_models(port, names, timeout=30):
+    """Loads these router models again once the router has stopped them (after a preset change)."""
+    deadline = time.time() + timeout
+    names = set(names)
+    while names and time.time() < deadline:
+        try:
+            status = {m["id"]: (m.get("status") or {}).get("value") for m in http_json(port, "/models")["data"]}
+        except Exception:  # noqa: BLE001
+            status = {}
+        for name in [n for n in names if status.get(n) == "unloaded"]:
+            names.discard(name)
+            try:
+                http_json(port, "/models/load", timeout=10, body={"model": name})
+            except Exception:  # noqa: BLE001
+                pass
+        time.sleep(0.5)
 
 
 def llama_units():
@@ -714,6 +769,33 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001
                 return self._json({"error": str(e)}, 502)
             return self._json({"ok": True, "result": res})
+
+        # Set (or reset to llama.cpp's default) a router's --fit-target, in the [*] section of its
+        # preset file, then make it re-read the file. The router unloads the models whose settings
+        # changed: the ones that were loaded are loaded again with the new value.
+        if self.path == "/api/router/fit-target":
+            port, mib = body.get("port"), body.get("mib")
+            if mib is not None and (not isinstance(mib, int) or isinstance(mib, bool) or not 0 <= mib <= 1 << 20):
+                return self._json({"error": "fit-target is a number of MiB"}, 400)
+            router = next((s for s in self.live.sample()["servers"]
+                           if s.get("role") == "router" and s["port"] == port), None)
+            if not router:
+                return self._json({"error": "no router on that port"}, 404)
+            preset = router["args"].get("models-preset")
+            if not isinstance(preset, str):
+                return self._json({"error": "this router has no --models-preset file"}, 400)
+            try:
+                set_preset_key(preset, "*", "fit-target", None if mib is None else str(mib))
+            except OSError as e:
+                return self._json({"error": f"can't write {preset}: {e.strerror}"}, 500)
+            loaded = [m["id"] for m in router.get("router_models") or [] if m.get("status") in ("loaded", "loading")]
+            try:
+                http_json(port, "/models?reload=1", timeout=10)
+            except Exception as e:  # noqa: BLE001
+                return self._json({"error": f"saved, but the router didn't reload: {e}"}, 502)
+            if loaded:
+                threading.Thread(target=reload_models, args=(port, loaded), daemon=True).start()
+            return self._json({"ok": True, "reloaded": loaded})
         return self._json({"error": "not found"}, 404)
 
 

@@ -56,7 +56,14 @@ function toast(msg) {
 function paint(id, html) {
   if (drawn[id] === html) return;
   drawn[id] = html;
-  $(id).innerHTML = html;
+  // Keep what's being typed in a field of this panel across the redraw
+  const el = $(id), active = document.activeElement;
+  const typing = active?.id && active.matches("input") && el.contains(active) ? { id: active.id, value: active.value } : null;
+  el.innerHTML = html;
+  if (typing) {
+    const input = document.getElementById(typing.id);
+    if (input) { input.value = typing.value; input.focus(); }
+  }
 }
 
 // A collapsible box that stays open across redraws
@@ -249,15 +256,17 @@ function serverHtml(s, child = false) {
   body += `<div class="section"><h3>Settings</h3>${chips(s.args)}</div>`;
 
   if (s.role === "router") {
-    const rm = s.router_models || [];
-    body += `<div class="section"><h3>Models it offers</h3><div class="router-models">${rm.map((m) => {
-      const tone = m.status === "loaded" ? "emerald" : m.status === "loading" ? "amber" : m.failed ? "rose" : "slate";
-      const btn = m.status === "loaded" || m.status === "loading"
-        ? `<button class="btn btn-small" data-router="${s.port}" data-action="unload" data-model="${esc(m.id)}">Unload</button>`
-        : `<button class="btn btn-small" data-router="${s.port}" data-action="load" data-model="${esc(m.id)}">Load</button>`;
-      return `<div class="router-model"><span class="dot" data-tone="${tone}"></span><code>${esc(m.id)}</code><span class="muted">${esc(m.status || "?")}${m.failed ? " (failed)" : ""}</span>${btn}</div>`;
-    }).join("") || `<p class="hint">None.</p>`}</div></div>`;
     if (s.preset?.["*"]) body += `<div class="section"><h3>Preset for every model <small class="muted">[*]</small></h3>${chips(s.preset["*"])}</div>`;
+    if (s.preset) {
+      const set = s.preset["*"]?.["fit-target"];
+      body += `<div class="section"><h3>VRAM left free <small class="muted">--fit-target</small></h3>
+        <form class="fit-form" data-fit="${s.port}">
+          <label class="field"><input id="fit-${s.port}" type="number" min="0" step="256" value="${esc(set ?? 1024)}" aria-label="fit-target in MiB"><span>MiB</span></label>
+          <button class="btn btn-small" type="submit">Apply</button>
+          ${set != null ? `<button class="btn btn-small btn-ghost" type="button" data-fit-reset>Default (1024)</button>` : `<span class="muted">llama.cpp's default</span>`}
+        </form>
+        <p class="hint">--fit fills the VRAM but keeps this much free. Applying it unloads the loaded model and loads it again with the new value.</p></div>`;
+    }
   } else {
     const caps = p.template_caps || {};
     const capList = [["tools", caps.supports_tools], ["parallel tool calls", caps.supports_parallel_tool_calls],
@@ -291,9 +300,23 @@ function serverHtml(s, child = false) {
           </span>
         </span>
         <span class="badges">${badges.join("")}</span>
+        ${s.role === "router" ? routerModelsHtml(s) : ""}
       </summary>
       <div class="repo__body">${body}</div>
     </details>`;
+}
+
+// A router's models with their Load / Unload buttons: on the router's row itself, always shown
+// (not in its folded details). Clicks on them don't fold the row (the handler preventDefaults).
+function routerModelsHtml(s) {
+  const rm = s.router_models || [];
+  return `<div class="router-models router-models--head">${rm.map((m) => {
+      const tone = m.status === "loaded" ? "emerald" : m.status === "loading" ? "amber" : m.failed ? "rose" : "slate";
+      const btn = m.status === "loaded" || m.status === "loading"
+        ? `<button class="btn btn-small" data-router="${s.port}" data-action="unload" data-model="${esc(m.id)}">Unload</button>`
+        : `<button class="btn btn-small" data-router="${s.port}" data-action="load" data-model="${esc(m.id)}">Load</button>`;
+      return `<div class="router-model"><span class="dot" data-tone="${tone}"></span><code>${esc(m.id)}</code><span class="muted">${esc(m.status || "?")}${m.failed ? " (failed)" : ""}</span>${btn}</div>`;
+    }).join("") || `<p class="hint">None.</p>`}</div>`;
 }
 
 function unitHtml(u) {
@@ -559,6 +582,39 @@ document.addEventListener("click", async (e) => {
     toast(`${action === "load" ? "Load" : "Unload"} failed: ${err.message}`);
   }
   tick();
+});
+
+// A router's --fit-target: Apply sends the field, Default removes it from the preset
+async function setFit(form, mib) {
+  const port = Number(form.dataset.fit);
+  form.querySelectorAll("button").forEach((b) => (b.disabled = true));
+  try {
+    const res = await getJson("api/router/fit-target", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ port, mib }),
+    });
+    const what = mib == null ? "back to the default (1024 MiB)" : `${mib} MiB`;
+    toast(`fit-target ${what}${res.reloaded?.length ? `: reloading ${res.reloaded.join(", ")}…` : ""}`);
+  } catch (err) {
+    toast(`fit-target failed: ${err.message}`);
+  }
+  document.activeElement?.blur();
+  tick();
+}
+
+document.addEventListener("submit", (e) => {
+  const form = e.target.closest("[data-fit]");
+  if (!form) return;
+  e.preventDefault();
+  const mib = Number(form.querySelector("input").value);
+  if (!Number.isInteger(mib) || mib < 0) return toast("fit-target is a whole number of MiB");
+  setFit(form, mib);
+});
+
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-fit-reset]");
+  if (btn) setFit(btn.closest("[data-fit]"), null);
 });
 
 $("#kinds").addEventListener("click", (e) => {
