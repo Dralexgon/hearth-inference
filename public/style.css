@@ -16,12 +16,13 @@
   --accent-fg: #ffffff;
 
   /* Who holds the VRAM: text models violet, image models sky, servers outside llama-swap amber,
-     the desktop slate. The *-fg is the readable text of the same hue. */
+     the desktop teal. The *-fg is the readable text of the same hue. */
   --rose: #f43f5e;    --rose-fg: #be123c;
   --amber: #f59e0b;   --amber-fg: #b45309;
   --sky: #0ea5e9;     --sky-fg: #0369a1;
   --violet: #8b5cf6;  --violet-fg: #6d28d9;
   --emerald: #10b981; --emerald-fg: #047857;
+  --teal: #14b8a6;    --teal-fg: #0f766e;
   --slate: #94a3b8;   --slate-fg: #475569;
 
   --mono: "Maple Mono NF", ui-monospace, "JetBrains Mono", monospace;
@@ -47,6 +48,7 @@
   --sky-fg: #7dd3fc;
   --violet-fg: #c4b5fd;
   --emerald-fg: #6ee7b7;
+  --teal-fg: #5eead4;
   --slate-fg: #cbd5e1;
 }
 
@@ -141,7 +143,7 @@ header {
 .seg[data-role="text"]    { --c: var(--violet); }
 .seg[data-role="image"]   { --c: var(--sky); }
 .seg[data-role="outside"] { --c: var(--amber); }
-.seg[data-role="desktop"] { --c: color-mix(in srgb, var(--slate) 75%, var(--fg) 25%); }
+.seg[data-role="desktop"] { --c: var(--teal); }
 .seg[data-role="driver"]  {
   --c: transparent; color: var(--muted);
   background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--slate) 35%, transparent) 0 6px, transparent 6px 12px);
@@ -159,7 +161,7 @@ header {
 .legend [data-role="text"] { --c: var(--violet); }
 .legend [data-role="image"] { --c: var(--sky); }
 .legend [data-role="outside"] { --c: var(--amber); }
-.legend [data-role="desktop"] { --c: color-mix(in srgb, var(--slate) 75%, var(--fg) 25%); }
+.legend [data-role="desktop"] { --c: var(--teal); }
 .legend [data-role="driver"] i { background: repeating-linear-gradient(135deg, var(--slate) 0 2px, transparent 2px 4px); }
 
 .now {

@@ -12,7 +12,7 @@ two apps can't fill the VRAM at once.
   `http://127.0.0.1:8094`).
 - **The GPU**: one bar for the VRAM, split by who holds it (from each process's DRM fdinfo): the
   text model in violet, the image model in blue, servers outside llama-swap in amber, the desktop
-  in grey, the driver hatched. Under it, the model that is loaded, how long ago, and when it will
+  in teal, the driver hatched. Under it, the model that is loaded, how long ago, and when it will
   unload on its own (`ttl` in llama-swap's config, 10 min), with **Unload**; then the requests
   running or waiting for the GPU, which app sent them (from the User-Agent) and **Cancel**. GPU
   busy, temperature, power, shared memory and RAM come from the amdgpu sysfs.
