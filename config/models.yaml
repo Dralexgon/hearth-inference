@@ -1,0 +1,58 @@
+# Every model llama-swap serves, by id (what apps ask for). llama-swap reads this file live:
+# saving it reloads the list, no commit or rebuild needed. A broken edit is refused (see
+# `journalctl --user -u llama-swap`) and the last good list stays. models-monitor's Add model
+# appends new text models and SDXL checkpoints here.
+#
+# Macros (set in module.nix, with the Nix store paths):
+#   ${llm}     llama-server with the shared flags (--fit keeps 4 GiB of VRAM free, flash attention,
+#              q8_0 KV cache, jinja); add -m and the model's own flags after it
+#   ${sd}      sd-server with the shared flags (VAE tiling, LoRAs from image-models/loras)
+#   ${zimage}  Z-Image Turbo's diffusion model, VAE and defaults: add its --llm text encoder
+#   ${models}  the text models folder, ${images} the image models folder
+# Every image model needs `checkEndpoint: /sdapi/v1/sd-models` (sd-server has no /health) and
+# `metadata: {kind: image}` (imagegen and Fireside list those); text models get `{kind: text}`.
+# Keep each cmd on one line: models-monitor reads this file without a YAML library.
+models:
+  qwen3.8-9b:
+    name: Qwen 3.8 9B
+    cmd: ${llm} -m ${models}/qwen3.8-9b-distill-uncensored-heretic-Q4_K_M.gguf --ctx-size 65536
+    metadata: {kind: text}
+
+  # Nova's Lilith
+  qwen3.5-9b:
+    name: Qwen 3.5 9B
+    cmd: ${llm} -m ${models}/qwen3.5-9b-abliterated-huihui.gguf --ctx-size 65536
+    metadata: {kind: text}
+
+  # Fireside's model: 128K context in one slot, eyes (the mmproj, on the CPU), and
+  # --load-mode none: the experts --fit leaves on the CPU are loaded in RAM instead of
+  # mmapped, or the kernel evicts them under memory pressure and prompts crawl.
+  gemma-4-26b:
+    name: Gemma 4 26B A4B
+    cmd: ${llm} -m ${models}/gemma-4-26B-A4B-it-ultra-uncensored-heretic-Q3_K_M.gguf --ctx-size 131072 --parallel 1 --cache-ram 2048 --load-mode none --mmproj ${models}/gemma-4-26B-A4B-it-mmproj-BF16.gguf --no-mmproj-offload
+    metadata: {kind: text}
+
+  z-image-turbo:
+    name: Z-Image Turbo
+    cmd: ${sd} ${zimage} --llm ${images}/text_encoders/Qwen3-4B-Q5_K_M.gguf
+    checkEndpoint: /sdapi/v1/sd-models
+    metadata: {kind: image}
+
+  z-image-turbo-uncensored:
+    name: Z-Image Turbo (uncensored)
+    cmd: ${sd} ${zimage} --llm ${images}/text_encoders/Z-Image-AbliteratedV1.Q5_K_M.gguf
+    checkEndpoint: /sdapi/v1/sd-models
+    metadata: {kind: image}
+
+  # ~12 GB of weights: only this one streams them from RAM (--offload-to-cpu)
+  chroma1-hd:
+    name: Chroma1-HD (uncensored)
+    cmd: ${sd} --diffusion-model ${images}/diffusion_models/Chroma1-HD-Q5_K_S.gguf --t5xxl ${images}/text_encoders/t5xxl_fp8_e4m3fn_scaled.safetensors --vae ${images}/vae/ae.safetensors --offload-to-cpu --steps 26 --cfg-scale 3.5 --sampling-method euler
+    checkEndpoint: /sdapi/v1/sd-models
+    metadata: {kind: image}
+
+  wai-illustrious:
+    name: WAI Illustrious v17 (anime SDXL)
+    cmd: ${sd} -m ${images}/checkpoints/waiIllustriousSDXL_v170.safetensors --steps 28 --cfg-scale 6 --sampling-method euler_a
+    checkEndpoint: /sdapi/v1/sd-models
+    metadata: {kind: image}

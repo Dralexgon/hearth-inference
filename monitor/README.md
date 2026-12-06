@@ -1,8 +1,8 @@
 # Models monitor
 
-A local page for my AI models: what holds the GPU right now, what waits for it, and every model
-file on disk. The models are run by [llama-swap](https://github.com/mostlygeek/llama-swap), one at
-a time (text models on `llama-server`, image models on `sd-server` from stable-diffusion.cpp), so
+A local page for my AI models (part of [alex-inference](../README.md)): what holds the GPU right
+now, what waits for it, and every model file on disk. The models are run by
+[llama-swap](https://github.com/mostlygeek/llama-swap), one at a time (text models on `llama-server`, image models on `sd-server` from stable-diffusion.cpp), so
 two apps can't fill the VRAM at once.
 
 - Run `./run.sh` (or **▶ Start** on its card in [Alex's portal](https://github.com/Dralexgon/portal)),
@@ -16,17 +16,22 @@ two apps can't fill the VRAM at once.
   unload on its own (`ttl` in llama-swap's config, 10 min), with **Unload**; then the requests
   running or waiting for the GPU, which app sent them (from the User-Agent) and **Cancel**. GPU
   busy, temperature, power, shared memory and RAM come from the amdgpu sysfs.
-- **Models in llama-swap**: every model in its config, text or image, with its state, its command
+- **Models in llama-swap**: every model in its config (the Nix-made base and `config/models.yaml`,
+  macros expanded), text or image, with its state, its command
   line, **Load** / **Unload** and its log.
 - **Last requests**: llama-swap's activity: model, app, tokens, speed, duration.
 - **Files on disk**: every `.gguf` under `~/dev/ai`, and the image models in
-  `~/dev/ai/alex-inference/image-models` (checkpoints, diffusion models, text encoders, VAEs, LoRAs, upscalers).
+  `image-models/` (checkpoints, diffusion models, text encoders, VAEs, LoRAs, upscalers).
   GGUF headers give parameters, quant, context, layers, chat template and all the metadata;
   safetensors headers give the size, dtype and model family (SDXL, FLUX, Z-Image, Chroma), and for
   a LoRA what it was trained on. **Used by** shows which llama-swap model or running server uses it.
 - **Add model**: paste a Hugging Face link to a `.gguf` or `.safetensors` file and pick what it is.
-  A text model goes to `~/dev/ai/alex-inference/models`, an image file to its folder in
-  `~/dev/ai/alex-inference/image-models` (a LoRA to `loras/`, imagegen lists it straight away). Progress, speed
+  A text model goes to `models/`, an image file to its folder in `image-models/` (a LoRA to
+  `loras/`, imagegen lists it straight away). A text model or an SDXL checkpoint is also added to
+  llama-swap (**Add it to llama-swap**, ticked by default): a new entry at the end of
+  `config/models.yaml` with the shared flags, checked with `llama-swap -validate` before it's
+  written, and llama-swap reloads it by itself. Other image files (diffusion models, encoders,
+  VAEs) need a hand-written line there. Progress, speed
   and time left are shown. A split model (`-00001-of-00003.gguf`) brings all its parts. The file is
   written as `.part` until complete: **Stop** keeps it, and the same link given again resumes it.
   It checks the disk space first, and sends `~/.cache/huggingface/token` to Hugging Face when there
@@ -35,7 +40,8 @@ two apps can't fill the VRAM at once.
   using the GPU.
 - llama-swap has an API key (its public Funnel: `~/dev/ai/llama-funnel`): the monitor sends the one
   in `~/dev/ai/llama-funnel/api-key` (or `$LLAMA_API_KEY_FILE`) when it exists.
-- The only things it changes are llama-swap's load / unload / cancel and the files it downloads.
+- The only things it changes are llama-swap's load / unload / cancel, the files it downloads and
+  the entries it adds to `config/models.yaml`.
   It only listens on `127.0.0.1` and checks the `Host` header (DNS rebinding); POSTs check the
   `Origin`.
 - **Who can do what.** Straight on `127.0.0.1:8480` (this PC): everything. Through the portal

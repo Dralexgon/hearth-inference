@@ -254,7 +254,7 @@ function drawModels() {
     [...state.open].filter((k) => k.startsWith("m:")), state.logs, !!state.files, state.access.act];
   once("models", sig, () => {
     if (!models.length) {
-      $("models").innerHTML = `<p class="empty">${l.swap.running ? "No model of this kind in llama-swap's config (models.nix in ~/dev/ai/alex-inference)." : "llama-swap is not running."}</p>`;
+      $("models").innerHTML = `<p class="empty">${l.swap.running ? "No model of this kind in llama-swap's config (config/models.yaml in ~/dev/ai/alex-inference)." : "llama-swap is not running."}</p>`;
       return;
     }
     $("models").innerHTML = models.map((m) => {
@@ -422,7 +422,7 @@ function drawDownloads() {
   $("downloads").innerHTML = items.length ? `<div class="rows" style="margin-bottom:10px">${items.map((d) => {
     const pct = d.total ? (d.done / d.total) * 100 : 0;
     const what = { waiting: "Starting…", downloading: `${bytes(d.done)} of ${d.total ? bytes(d.total) : "?"}${d.speed ? `, ${bytes(d.speed)}/s` : ""}${d.speed && d.total ? `, ${duration((d.total - d.done) / d.speed)} left` : ""}`,
-      done: "Done", failed: `Failed: ${d.error}`, cancelled: "Stopped (give the same link again to resume)" }[d.state];
+      done: d.model_id ? `Done, in llama-swap as ${d.model_id}` : d.register_error ? `Done, not added to llama-swap: ${d.register_error}` : "Done", failed: `Failed: ${d.error}`, cancelled: "Stopped (give the same link again to resume)" }[d.state];
     const btn = ["waiting", "downloading"].includes(d.state) ? "Stop" : "Clear";
     return `<div class="row"><div class="row__head"><span class="dot" data-state="${d.state === "done" ? "ready" : d.state === "failed" ? "failed" : "starting"}"></span>
       <div class="row__title"><b>${esc(d.file)}</b><small>${esc(what)}</small>
@@ -439,7 +439,10 @@ function updateAddDest() {
   const r = state.files?.roots;
   if (!r) return;
   const folder = k === "llm" ? r.llm_downloads : `${r.image}/${ADD_FOLDER[k]}`;
-  $("add-dest").textContent = `Saved in ${home(folder)}. A Hugging Face file link (its page or its download link) to a .gguf or .safetensors file. A split GGUF (-00001-of-00003) brings all its parts; a stopped download resumes when the link is given again.`;
+  const reg = ["llm", "checkpoint"].includes(k);
+  $("add-register-label").hidden = !reg;
+  $("add-dest").textContent = `Saved in ${home(folder)}.${reg ? ` With the box ticked it joins llama-swap with the shared flags: tune its line in ${home(r.models_yaml || "config/models.yaml")} afterwards (context size…).` : " Not added to llama-swap on its own: use it in a model's line in models.yaml."}`
+    + ` A Hugging Face file link (its page or its download link) to a .gguf or .safetensors file. A split GGUF (-00001-of-00003) brings all its parts; a stopped download resumes when the link is given again.`;
 }
 
 // ---------- Outside llama-swap ----------
@@ -527,7 +530,8 @@ $("add-url").addEventListener("input", () => {
 $("add-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
-    await api("api/download", { url: $("add-url").value, kind: $("add-kind").value });
+    await api("api/download", { url: $("add-url").value, kind: $("add-kind").value,
+      register: !$("add-register-label").hidden && $("add-register").checked });
     $("add-url").value = "";
     toast("Download started");
     refresh();

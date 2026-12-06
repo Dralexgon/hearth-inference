@@ -4,15 +4,16 @@
 Run:  python3 server.py [--port 8480] [--swap http://127.0.0.1:8094]
 Then open http://localhost:8480
 
-The models run in llama-swap (~/dev/ai/alex-inference): one model in the VRAM at a time, loaded
-on demand. This page shows
+The models run in llama-swap (alex-inference, the repo this folder is in): one model in the VRAM
+at a time, loaded on demand. This page shows
   - the GPU (amdgpu sysfs) and what each process holds in its VRAM (DRM fdinfo)
   - llama-swap's models, their state, and the requests in flight or waiting (its event stream)
   - the last requests (tokens/s, durations) and each model's log
   - every model file on disk: .gguf anywhere under ~/dev/ai, and the image models
     (.safetensors / .gguf) in the image folder, read from their headers
   - llama-servers / sd-servers running outside llama-swap and their units
-What it changes: load / unload a model, cancel a request, download a model file.
+What it changes: load / unload a model, cancel a request, download a model file and add it to
+llama-swap's list (config/models.yaml).
 
 Only listens on 127.0.0.1 and checks the Host header. Standard library only.
 """
@@ -25,6 +26,7 @@ import shlex
 import shutil
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -42,9 +44,11 @@ UID = os.getuid()
 PAGE = os.sysconf("SC_PAGE_SIZE")
 TICKS = os.sysconf("SC_CLK_TCK")
 
+INFERENCE = HERE.parent                              # alex-inference, this folder's repo
 LLM_ROOTS = [HOME / "dev/ai"]                        # .gguf files, anywhere below
-IMAGE_ROOT = HOME / "dev/ai/alex-inference/image-models"# image models, one folder per kind
-LLM_DOWNLOADS = HOME / "dev/ai/alex-inference/models"
+IMAGE_ROOT = INFERENCE / "image-models"              # image models, one folder per kind
+LLM_DOWNLOADS = INFERENCE / "models"
+MODELS_YAML = INFERENCE / "config/models.yaml"       # llama-swap's model list, read live by it
 # Image folders: folder name -> kind shown on the page (and where a download of that kind goes)
 IMAGE_KINDS = {"checkpoints": "checkpoint", "diffusion_models": "diffusion", "unet": "diffusion",
                "text_encoders": "encoder", "clip": "encoder", "vae": "vae", "loras": "lora",
@@ -394,7 +398,8 @@ class Files:
                               "size": st.st_size, "mtime": st.st_mtime})
             self.result = {"files": files, "scanned": time.time(),
                            "roots": {"llm": [str(r) for r in LLM_ROOTS], "image": str(IMAGE_ROOT),
-                                     "llm_downloads": str(LLM_DOWNLOADS)}}
+                                     "llm_downloads": str(LLM_DOWNLOADS),
+                                     "models_yaml": str(MODELS_YAML)}}
             return self.result
 
 
@@ -456,6 +461,7 @@ class Downloads:
 
     def __init__(self, files):
         self.files = files
+        self.live = None  # set in main(): gives llama-swap's command line, to validate models.yaml
         self.items = {}  # id -> state, shown on the page
         self.lock = threading.Lock()
         self.next_id = 1
@@ -464,7 +470,7 @@ class Downloads:
         with self.lock:
             return [{k: v for k, v in d.items() if not k.startswith("_")} for d in self.items.values()]
 
-    def add(self, url, kind):
+    def add(self, url, kind, register=False):
         if kind != "llm" and kind not in KIND_FOLDER:
             raise ValueError("unknown kind of model")
         files = download_urls(url)
@@ -482,7 +488,9 @@ class Downloads:
                 del self.items[old]  # a stopped or failed try of these files is replaced
             d = {"id": self.next_id, "url": url, "file": todo[0][1], "files": [n for _, n in todo], "kind": kind,
                  "folder": str(folder), "state": "waiting", "done": 0, "total": None, "speed": 0, "error": None,
-                 "started": time.time(), "_cancel": threading.Event()}
+                 "started": time.time(), "_cancel": threading.Event(),
+                 "_first": sorted(n for _, n in files)[0],
+                 "register": bool(register) and kind in REGISTER_KINDS, "model_id": None, "register_error": None}
             self.items[self.next_id] = d
             self.next_id += 1
         threading.Thread(target=self._run, args=(d, folder, todo), daemon=True).start()
@@ -514,6 +522,11 @@ class Downloads:
                 self._fetch(d, folder, url, name, done_before)
                 done_before += (folder / name).stat().st_size
             d["state"] = "done"
+            if d["register"]:
+                try:
+                    d["model_id"] = register_model(d["_first"], d["kind"], self.live.swap_argv if self.live else [])
+                except (ValueError, OSError, subprocess.SubprocessError) as e:
+                    d["register_error"] = str(e)
         except Exception as e:  # noqa: BLE001
             d["state"] = "cancelled" if d["_cancel"].is_set() else "failed"
             if not d["_cancel"].is_set():
@@ -600,30 +613,140 @@ def parse_time(s):
         return None
 
 
-def read_swap_config(path):
-    """{model id: {"cmd": ..., "ttl": ...}} and the global TTL, out of the YAML Nix writes
-    (models at two spaces of indent, their keys at four; no YAML library in the standard library)."""
-    models, ttl, current, in_models = {}, 0, None, False
+def _yaml_scalar(val):
+    val = re.sub(r"\s+#.*$", "", val.strip())  # an inline comment
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+        val = val[1:-1]
+    return val
+
+
+def _read_yaml(path):
+    """The two levels of llama-swap's config this page needs, without a YAML library:
+    {top key: scalar or {key: {field: scalar}}}. Fields are one line each (`cmd: ...`); a folded
+    or multi-line scalar is joined with spaces."""
+    out, top, current, field = {}, None, None, None
     try:
         lines = Path(path).read_text().splitlines()
     except OSError:
-        return {}, 0
+        return {}
     for line in lines:
-        if m := re.match(r"^globalTTL:\s*(\d+)", line):
-            ttl = int(m[1])
-        if re.match(r"^\S", line):
-            in_models = line.startswith("models:")
-            current = None
+        if not line.strip() or line.lstrip().startswith("#") or line.startswith(("%", "---")):
             continue
-        if not in_models:
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            m = re.match(r"^([^\s:#][^:]*):\s*(.*)$", line)
+            top, current, field = (m[1].strip("'\""), None, None) if m else (None, None, None)
+            if m:
+                out[top] = _yaml_scalar(m[2]) if m[2].strip() else {}
             continue
-        if m := re.match(r"^  ([^\s:][^:]*):\s*$", line):
-            current = m[1].strip("'\"")
-            models[current] = {}
-        elif current and (m := re.match(r"^    (\w+):\s*(.*)$", line)):
-            val = m[2].strip()
-            models[current][m[1]] = val.strip("'\"") if val else ""
-    return models, ttl
+        if top is None or not isinstance(out.get(top), dict):
+            continue
+        if indent == 2 and (m := re.match(r"^  ([^\s:#][^:]*):\s*(.*)$", line)):
+            key, val = m[1].strip("'\""), _yaml_scalar(m[2])
+            if top == "macros":
+                out[top][key] = "" if val in (">", ">-", "|", "|-") else val
+                current, field = key, None
+            else:
+                out[top][key], current, field = {}, key, None
+        elif current and indent == 4 and top != "macros" and (m := re.match(r"^    (\w+):\s*(.*)$", line)):
+            field = m[1]
+            val = _yaml_scalar(m[2])
+            out[top][current][field] = "" if val in (">", ">-", "|", "|-") else val
+        elif current and indent > (2 if top == "macros" else 4):  # the rest of a long scalar
+            if top == "macros":
+                out[top][current] = (out[top][current] + " " + line.strip()).strip()
+            elif field:
+                out[top][current][field] = (out[top][current][field] + " " + line.strip()).strip()
+    return out
+
+
+def expand_macros(text, macros):
+    """llama-swap's ${name} macros (a macro may use another); ${PORT} and ${env.*} stay."""
+    for _ in range(5):
+        new = re.sub(r"\$\{([\w.-]+)\}", lambda m: macros.get(m[1], m[0]), text)
+        if new == text:
+            break
+        text = new
+    return text
+
+
+def read_swap_config(path, config_dir=None):
+    """{model id: {"cmd": ..., "ttl": ...}} and the global TTL, out of llama-swap's config (the
+    one Nix writes: settings and macros) and the *.yaml files of its -config-dir (the models,
+    config/models.yaml). Macros are expanded in each cmd."""
+    base = _read_yaml(path) if path else {}
+    models = dict(base.get("models") or {}) if isinstance(base.get("models"), dict) else {}
+    macros = dict(base.get("macros") or {}) if isinstance(base.get("macros"), dict) else {}
+    if config_dir and Path(config_dir).is_dir():
+        for f in sorted(Path(config_dir).glob("*.y*ml")):
+            extra = _read_yaml(f)
+            if isinstance(extra.get("macros"), dict):
+                macros.update(extra["macros"])
+            if isinstance(extra.get("models"), dict):
+                models.update(extra["models"])
+    for cfg in models.values():
+        if "cmd" in cfg:
+            cfg["cmd"] = expand_macros(cfg["cmd"], macros)
+    ttl = base.get("globalTTL", "0")
+    return models, int(ttl) if isinstance(ttl, str) and ttl.isdigit() else 0
+
+
+# Adding a downloaded model to llama-swap: a new entry at the end of config/models.yaml, written
+# only once `llama-swap -validate` accepts it (llama-swap then reloads the file by itself).
+REGISTER_KINDS = {"llm", "checkpoint"}
+SAFE_NAME = re.compile(r"^[\w.+-]+$")
+
+
+def model_id(filename):
+    stem = re.sub(r"(-\d{5}-of-\d{5})?\.(gguf|safetensors)$", "", filename, flags=re.I)
+    return re.sub(r"[^a-z0-9.]+", "-", stem.lower()).strip("-.") or "model"
+
+
+def register_model(filename, kind, swap_argv):
+    """Adds the file to config/models.yaml. Returns the new model's id, or raises ValueError."""
+    if kind not in REGISTER_KINDS:
+        raise ValueError("only text models and SDXL checkpoints can be added on their own")
+    if "mmproj" in filename.lower():
+        raise ValueError("an mmproj (a model's eyes) goes in its model's cmd, as --mmproj")
+    if not SAFE_NAME.match(filename):
+        raise ValueError("the file name has characters models.yaml would need quoted: add it by hand")
+    try:
+        text = MODELS_YAML.read_text()
+    except OSError as e:
+        raise ValueError(f"can't read {MODELS_YAML}: {e}") from None
+    tops = [l for l in text.splitlines() if re.match(r"^[^\s#]", l)]
+    if not tops or not tops[-1].startswith("models:"):
+        raise ValueError("models.yaml doesn't end with its models: list, add it by hand")
+    folder = "${models}" if kind == "llm" else "${images}/checkpoints"
+    if f"{folder}/{filename}" in text:
+        raise ValueError("already in models.yaml")
+    existing = set(_read_yaml(MODELS_YAML).get("models") or {})
+    base_id = mid = model_id(filename)
+    n = 2
+    while mid in existing:
+        mid, n = f"{base_id}-{n}", n + 1
+    stem = re.sub(r"(-\d{5}-of-\d{5})?\.(gguf|safetensors)$", "", filename, flags=re.I)
+    if kind == "llm":
+        entry = (f"  {mid}:\n    name: {json.dumps(stem)}\n    cmd: ${{llm}} -m {folder}/{filename}\n"
+                 f"    metadata: {{kind: text}}\n")
+    else:
+        entry = (f"  {mid}:\n    name: {json.dumps(stem)}\n    cmd: ${{sd}} -m {folder}/{filename}\n"
+                 f"    checkEndpoint: /sdapi/v1/sd-models\n    metadata: {{kind: image}}\n")
+    new = text.rstrip("\n") + "\n\n  # Added by models-monitor\n" + entry
+    # Checked in a folder of its own (not config/: llama-swap watches it), then swapped in at once
+    with tempfile.TemporaryDirectory(prefix="models-monitor-") as tmp_dir:
+        (Path(tmp_dir) / "models.yaml").write_text(new)
+        base = arg_value(swap_argv or [], "--config", "-config")
+        exe = shutil.which("llama-swap")
+        if base and exe:
+            res = subprocess.run([exe, "-validate", "-config", base, "-config-dir", tmp_dir],
+                                 capture_output=True, text=True, timeout=20)
+            if res.returncode:
+                raise ValueError("llama-swap refused it: " + (res.stderr or res.stdout).strip()[:300])
+    tmp = MODELS_YAML.parent / ".models.yaml.part"
+    tmp.write_text(new)
+    os.replace(tmp, MODELS_YAML)
+    return mid
 
 
 class Swap:
@@ -945,6 +1068,7 @@ class Live:
         self.boot = time.time() - float(read("/proc/uptime", "0").split()[0])
         self.pool = ThreadPoolExecutor(4)
         self.last = (0.0, None)
+        self.swap_argv = []  # llama-swap's command line, last seen
 
     def sample(self):
         with self.lock:
@@ -1016,9 +1140,10 @@ class Live:
 
             # llama-swap's models, with the process running each one
             config, ttl = {}, 0
-            cfg_path = arg_value(swap_argv, "--config", "-config") if swap_pid else None
-            if cfg_path:
-                config, ttl = read_swap_config(cfg_path)
+            self.swap_argv = swap_argv
+            if swap_pid:
+                config, ttl = read_swap_config(arg_value(swap_argv, "--config", "-config"),
+                                               arg_value(swap_argv, "--config-dir", "-config-dir"))
             snap = self.swap.snapshot()
             listed = {m["id"]: m for m in self.swap.models()}
             activity = self.swap.activity()
@@ -1304,7 +1429,8 @@ class Handler(SimpleHTTPRequestHandler):
             if not isinstance(body.get("url"), str):
                 return self._json({"error": "bad request"}, 400)
             try:
-                return self._json({"ok": True, "id": self.downloads.add(body["url"], body.get("kind", "llm"))})
+                return self._json({"ok": True, "id": self.downloads.add(body["url"], body.get("kind", "llm"),
+                                                                       body.get("register") is True)})
             except (ValueError, OSError) as e:
                 return self._json({"error": str(e)}, 400)
         return self._json({"error": "not found"}, 404)
@@ -1327,6 +1453,7 @@ def main():
     Handler.downloads = Downloads(Handler.files)
     Handler.swap = Swap(args.swap)
     Handler.live = Live(Handler.swap)
+    Handler.downloads.live = Handler.live
     Handler.port = args.port
     threading.Thread(target=Handler.files.scan, daemon=True).start()  # warm the cache
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)

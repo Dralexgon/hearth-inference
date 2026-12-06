@@ -1,6 +1,7 @@
 # alex-inference: local inference for the whole PC: llama-swap on 127.0.0.1:8094, text models on llama.cpp's
 # llama-server (ROCm), image models on stable-diffusion.cpp's sd-server (ROCm). Imported by the
-# dotfiles' nixos/modules/llm.nix through the `alex-inference` flake input. The model list is models.nix.
+# dotfiles' nixos/modules/llm.nix through the `alex-inference` flake input. The model list is
+# config/models.yaml, read live from the checkout.
 { lib, pkgs, username, ... }:
 
 let
@@ -20,28 +21,22 @@ let
     rocmGpuTargets = [ "gfx1201" ];
   };
 
-  # A chat model (opencode's "llama" provider, Fireside, Nova, Open WebUI).
-  # --fit sizes the context and the GPU layers to the free VRAM and keeps 4 GiB of it free: at
-  # ~15.4 GB used, Hyprland crashed (amdgpu "Not enough memory for command submission").
-  llm = name: file: extra: {
-    inherit name;
-    cmd = "${pkgs.llama-cpp-rocm}/bin/llama-server --host 127.0.0.1 --port \${PORT} -m ${models}/${file}"
-      + " --fit on --fit-target 4096 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja --no-webui"
-      + " ${extra}";
-    metadata.kind = "text";
+  # Macros for config/models.yaml, the model list llama-swap reads live from the checkout (so
+  # adding a model needs no rebuild). Nix fills in the store paths; models.yaml lists the models.
+  macros = {
+    # A chat model (opencode's "llama" provider, Fireside, Nova, Open WebUI). --fit sizes the
+    # context and the GPU layers to the free VRAM and keeps 4 GiB of it free: at ~15.4 GB used,
+    # Hyprland crashed (amdgpu "Not enough memory for command submission").
+    llm = "${pkgs.llama-cpp-rocm}/bin/llama-server --host 127.0.0.1 --port \${PORT}"
+      + " --fit on --fit-target 4096 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja --no-webui";
+    # An image model: one sd-server per model (it preloads the model given on its command line).
+    # The flags after the model files are its defaults when a request leaves them out.
+    sd = "${stable-diffusion}/bin/sd-server --listen-ip 127.0.0.1 --listen-port \${PORT}"
+      + " --vae-tiling --lora-model-dir ${images}/loras";
+    zimage = "--diffusion-model ${images}/diffusion_models/z-image-turbo-Q5_K_M.gguf"
+      + " --vae ${images}/vae/ae.safetensors --steps 8 --cfg-scale 1";
+    inherit models images;
   };
-
-  # An image model: one sd-server per model (it preloads the model given on its command line).
-  # The flags after the model files are its defaults when a request leaves them out.
-  image = name: args: {
-    inherit name;
-    cmd = "${stable-diffusion}/bin/sd-server --listen-ip 127.0.0.1 --listen-port \${PORT}"
-      + " --vae-tiling --lora-model-dir ${images}/loras ${args}";
-    checkEndpoint = "/sdapi/v1/sd-models"; # sd-server has no /health
-    metadata.kind = "image";
-  };
-  zimage = encoder: "--diffusion-model ${images}/diffusion_models/z-image-turbo-Q5_K_M.gguf"
-    + " --llm ${images}/text_encoders/${encoder} --vae ${images}/vae/ae.safetensors --steps 8 --cfg-scale 1";
 
   # llama-swap: every local model behind one port. A request names its model; llama-swap starts
   # it and stops whatever else is loaded first (no groups = one model in the VRAM at a time), so
@@ -54,9 +49,10 @@ let
     logToStdout = "proxy";
     startPort = 10001;
     apiKeys = lib.optional withKey "\${env.LLAMA_SWAP_API_KEY}";
-    models = import ./models.nix { inherit llm image zimage models images; };
+    inherit macros;
   };
-  # Checked with `llama-swap -validate` at build time, like the NixOS module does
+  # The base config (settings and macros, no models), checked with `llama-swap -validate` at build
+  # time. The models come from config/ at run time (-config-dir), reloaded on change (-watch-config).
   swapConfig = withKey:
     pkgs.runCommandLocal "llama-swap${lib.optionalString withKey "-key"}.yaml" {
       file = (pkgs.formats.yaml { }).generate "llama-swap.yaml" (swapSettings withKey);
@@ -94,7 +90,8 @@ in
           export LLAMA_SWAP_API_KEY
           config=${swapConfig true}
         fi
-        exec ${pkgs.llama-swap}/bin/llama-swap --listen 127.0.0.1:8094 --config "$config"
+        exec ${pkgs.llama-swap}/bin/llama-swap --listen 127.0.0.1:8094 --config "$config" \
+          -config-dir ${root}/config -watch-config
       '';
       Restart = "on-failure";
     };

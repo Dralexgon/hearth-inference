@@ -298,3 +298,8 @@ footer { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wr
   .queue li { grid-template-columns: 1fr auto; }
   .queue .what { grid-column: 1 / -1; grid-row: 2; }
 }
+
+/* "Add it to llama-swap" under the download form */
+.check { display: flex; align-items: center; gap: 8px; margin: 8px 0 4px; font-size: 0.9rem; cursor: pointer; }
+.check[hidden] { display: none; }
+.check input { accent-color: var(--accent, currentColor); }
