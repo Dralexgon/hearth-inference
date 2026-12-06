@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Models monitor</title>
+  <link rel="icon" href="logo.svg" type="image/svg+xml">
+  <script>
+    // Theme before the first paint (no flash): saved choice, else the system.
+    (() => {
+      let saved = null;
+      try { saved = localStorage.getItem("theme"); } catch {}
+      document.documentElement.dataset.theme = saved || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    })();
+  </script>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand">
+        <img src="logo.svg" alt="">
+        <div>
+          <h1>Models monitor</h1>
+          <p>What holds the GPU, what waits for it, and every model file.</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="pause" class="btn btn-ghost" type="button" aria-pressed="false" title="Pause or resume the live updates (every 2 s)">
+          <span class="live-dot"></span><span id="pause-label">Live</span>
+        </button>
+        <button id="theme-toggle" class="btn btn-ghost" type="button">Theme</button>
+      </div>
+    </header>
+
+    <div id="alert" class="alert" role="alert" hidden></div>
+
+    <section class="bay" id="bay" aria-label="The GPU">
+      <p class="now__empty">Reading the GPU…</p>
+    </section>
+
+    <section aria-labelledby="models-title">
+      <div class="section-head">
+        <h2 id="models-title">Models in llama-swap <small id="models-count"></small></h2>
+        <div class="toolbar" style="margin:0">
+          <div class="segmented" id="model-kinds" role="group" aria-label="Kind of model"></div>
+          <button id="unload-all" class="btn btn-small" type="button" hidden>Unload all</button>
+        </div>
+      </div>
+      <p class="hint">A request names its model: llama-swap loads it and unloads the one before. Idle models unload on their own.</p>
+      <div class="rows" id="models"></div>
+    </section>
+
+    <section aria-labelledby="requests-title">
+      <div class="section-head"><h2 id="requests-title">Last requests</h2></div>
+      <div class="table-wrap" id="requests"></div>
+    </section>
+
+    <section aria-labelledby="files-title">
+      <div class="section-head">
+        <h2 id="files-title">Files on disk <small id="files-count"></small></h2>
+        <div class="toolbar" style="margin:0">
+          <button id="rescan" class="btn btn-small" type="button" hidden>Rescan</button>
+          <button id="add-model" class="btn btn-primary btn-small" type="button" hidden aria-expanded="false" aria-controls="add-form">Add model</button>
+        </div>
+      </div>
+      <form class="add" id="add-form" hidden>
+        <label for="add-url"><b>Download a model file</b></label>
+        <div class="add__row">
+          <input id="add-url" type="url" required placeholder="https://huggingface.co/<user>/<repo>/blob/main/<file>.gguf" autocomplete="off" spellcheck="false">
+          <select id="add-kind" aria-label="What it is"></select>
+          <button class="btn btn-primary" type="submit">Download</button>
+        </div>
+        <p class="hint" id="add-dest" style="margin:0"></p>
+      </form>
+      <div id="downloads"></div>
+      <div class="toolbar">
+        <label class="search"><span class="visually-hidden">Search the files</span>
+          <input id="search" type="search" placeholder="Search a name, file, family or quant" autocomplete="off">
+        </label>
+        <div class="segmented" id="file-kinds" role="group" aria-label="Kind of file"></div>
+      </div>
+      <div class="rows" id="files"><p class="empty">Reading the model files…</p></div>
+    </section>
+
+    <section aria-labelledby="outside-title">
+      <div class="section-head"><h2 id="outside-title">Outside llama-swap</h2></div>
+      <p class="hint">Model servers started without llama-swap. While one holds the VRAM, a llama-swap text model falls back to the CPU.</p>
+      <div class="rows" id="outside"></div>
+      <h2 style="margin:24px 0 10px">Everything on the GPU</h2>
+      <div class="table-wrap" id="gpu-procs"></div>
+    </section>
+
+    <footer>
+      <span id="info"></span>
+      <span>Made by Dralexgon</span>
+    </footer>
+  </main>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>
