@@ -261,7 +261,9 @@ function drawModels() {
       const key = `m:${m.id}`;
       const open = state.open.has(key);
       const disk = m.files.reduce((s, f) => s + (fileSize(f) || 0), 0);
-      const dot = m.in_use ? "busy" : m.state;
+      // A request for a model that isn't loaded yet waits for the GPU: amber, not the busy green
+      const waiting = m.in_use && m.state !== "ready";
+      const dot = waiting ? "starting" : m.in_use ? "busy" : m.state;
       const side = m.process ? `${gib(m.process.vram)} GiB in VRAM` : disk ? `${gib(disk)} GiB on disk` : "";
       const btn = !state.access.act ? "" : m.state === "stopped"
         ? `<button class="btn btn-small" data-load="${esc(m.id)}">Load</button>`
@@ -294,7 +296,7 @@ function drawModels() {
           <button class="row__title" type="button" data-toggle="${esc(key)}" aria-expanded="${open}">
             <b>${esc(m.name)}</b> ${tag(m.kind === "image" ? "image" : "text", m.kind === "image" ? "sky" : "violet")}
             <small>${esc(m.id)}</small></button>
-          <span class="row__side">${esc(STATE_TEXT[m.state] || m.state)}${side ? `<br>${esc(side)}` : ""}</span>
+          <span class="row__side">${esc(waiting && m.state === "stopped" ? "Waiting for the GPU" : STATE_TEXT[m.state] || m.state)}${side ? `<br>${esc(side)}` : ""}</span>
           <span class="row__actions">${btn}</span></div>${body}</div>`;
     }).join("");
     for (const pre of $("models").querySelectorAll("pre.log")) pre.scrollTop = pre.scrollHeight;
