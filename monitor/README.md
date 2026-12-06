@@ -20,8 +20,14 @@ two apps can't fill the VRAM at once.
   macros expanded), text or image, with its state, its command
   line, **Load** / **Unload** and its log. An entry whose file isn't on disk any more is tagged
   **file missing** (entries are never removed on their own).
-- **Last requests**: llama-swap's activity: who sent it (the app, from the User-Agent in llama-swap's
-  capture of the request, read once per request), model, tokens, speed, duration.
+- **Last requests**: every request llama-swap answered, kept in SQLite
+  (`~/.local/share/models-monitor/requests.db`, `--db` or `$MODELS_MONITOR_DB` to move it;
+  `history.py`), so the list survives llama-swap restarts. On each of llama-swap's activity events
+  the monitor saves the request: model, status, tokens (in, cached, out, drafted), speeds,
+  duration, who sent it (the app, from the User-Agent: Open WebUI is the `aiohttp` one), and
+  llama-swap's capture: the request and response headers and bodies (its `Authorization` is
+  already hidden). A capture too big for llama-swap's capture buffer (5 MB by default, so big
+  pictures) is saved without it. Click a request's time to see all of it (signed-in only).
 - **Files on disk**: every `.gguf` under `~/dev/ai`, and the image models in
   `image-models/` (checkpoints, diffusion models, text encoders, VAEs, LoRAs, upscalers).
   GGUF headers give parameters, quant, context, layers, chat template and all the metadata;
@@ -51,7 +57,7 @@ two apps can't fill the VRAM at once.
   (nginx adds `X-Forwarded-Proto`), the portal says who is looking (its `/api/me`, with the
   `hub_session` cookie; `$MODELS_MONITOR_HUB_ME` to change it): `private` sees everything,
   `private` + `start` may also load, unload, cancel, add models and rescan. Everyone else (the site
-  made public) gets a read-only page: no buttons, every POST refused, no logs, downloads, IPs or
+  made public) gets a read-only page: no buttons, every POST refused, no logs, request contents, downloads, IPs or
   other apps' units, secrets hidden in command lines, and `~` instead of the home folder. The portal not answering
   counts as nobody.
 - Model metadata is escaped everywhere (a file's header could hold HTML, and the page shares the

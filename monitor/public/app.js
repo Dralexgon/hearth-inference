@@ -5,7 +5,7 @@ const $ = (id) => document.getElementById(id);
 const state = {
   live: null, files: null, access: { full: false, act: false },
   paused: false, modelKind: "all", modelCensor: "all", fileKind: "all", search: "",
-  open: new Set(), logs: {}, drawn: {},
+  open: new Set(), logs: {}, drawn: {}, req: null, reqs: {},
 };
 
 // ---------- Formatting ----------
@@ -126,7 +126,7 @@ function draw() {
   }
   drawBay();
   drawModels();
-  once("requests", swap.activity, drawRequests);
+  once("requests", [swap.activity, state.req, !!state.reqs[state.req], state.access.full], drawRequests);
   once("outside", [l.outside.map((p) => [p.pid, Math.round(p.vram / 2 ** 24), p.props]), l.units], drawOutside);
   once("gpu", l.gpu_procs.map((p) => [p.pid, Math.round(p.vram / 2 ** 22), p.role]), drawGpuProcs);
   once("downloads", l.downloads, drawDownloads);
@@ -314,22 +314,60 @@ function drawModels() {
 
 // ---------- Last requests ----------
 
+function when(t) {
+  if (!t) return "?";
+  const d = new Date(t * 1000);
+  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.toDateString() === new Date().toDateString() ? time
+    : `${d.toLocaleDateString([], { day: "numeric", month: "short" })} ${time}`;
+}
+
+function requestDetail(a) {
+  const r = state.reqs[a.key];
+  if (!r) return `<p class="empty">Loading…</p>`;
+  if (r.error) return `<p class="empty">${esc(r.error)}</p>`;
+  const t = (k) => (r[k] > 0 ? r[k] : null);
+  const headers = (h) => h ? `<table class="meta">${Object.entries(h).map(([k, v]) =>
+    `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("")}</table>` : "";
+  const body = (title, text) => text == null ? "" : `<h3>${title}</h3><pre class="log">${esc(text)}</pre>`;
+  return `${facts([
+    ["When", esc(new Date(r.time * 1000).toLocaleString())], ["App", esc(r.who)], ["User-Agent", esc(r.user_agent)],
+    ["From", esc(r.src)], ["Path", esc(r.path)], ["Status", esc(r.status)],
+    ["Took", esc(duration((r.duration_ms || 0) / 1000))], ["Tokens in", esc(t("input_tokens"))],
+    ["Cached", esc(t("cache_tokens"))], ["Tokens out", esc(t("output_tokens"))],
+    ["Prompt speed", t("prompt_per_second") && esc(`${r.prompt_per_second.toFixed(0)} tok/s`)],
+    ["Speed", t("tokens_per_second") && esc(`${r.tokens_per_second.toFixed(1)} tok/s`)],
+    ["Drafted", t("draft_tokens") && esc(`${r.draft_acc_tokens} / ${r.draft_tokens} accepted`)],
+    ["llama-swap id", esc(r.swap_id)],
+  ])}
+  ${r.has_capture ? `<h3>Request headers</h3>${headers(r.req_headers)}${body("Request", r.req_body)}
+    <h3>Response headers</h3>${headers(r.resp_headers)}${body("Response", r.resp_body)}`
+    : `<p class="hint">llama-swap kept no capture of this one (too big for its capture buffer), only its numbers.</p>`}`;
+}
+
 function drawRequests() {
   const rows = state.live.swap.activity;
-  if (!rows.length) { $("requests").innerHTML = `<p class="empty">No request since llama-swap started.</p>`; return; }
+  const saved = state.live.swap.history;
+  $("requests-count").textContent = saved ? `${saved} saved` : "";
+  if (!rows.length) { $("requests").innerHTML = `<p class="empty">No request yet.</p>`; return; }
   const name = (id) => state.live.swap.models.find((m) => m.id === id)?.name || id;
   $("requests").innerHTML = `<table class="list"><thead><tr><th>When</th><th>Who</th><th>Model</th><th>What</th>
     <th class="num">Took</th><th class="num">Tokens out</th><th class="num">Speed</th></tr></thead><tbody>
     ${rows.map((a) => {
       const ok = a.status >= 200 && a.status < 300;
       const t = a.tokens || {};
-      return `<tr><td>${esc(a.time ? new Date(a.time * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "?")}</td>
+      const open = state.req === a.key;
+      const first = state.access.full
+        ? `<button class="req-btn" type="button" data-req="${a.key}" aria-expanded="${open}">${esc(when(a.time))}</button>`
+        : esc(when(a.time));
+      return `<tr${open ? ' class="open"' : ""}><td>${first}</td>
         <td>${esc(a.who || "?")}</td>
         <td>${esc(name(a.model))}</td>
         <td>${esc(action(a.path))}${ok ? "" : ` ${tag(a.status === 502 ? "cut" : `error ${a.status}`, "rose")}`}</td>
         <td class="num">${esc(duration((a.duration || 0) / 1000))}</td>
         <td class="num">${t.output_tokens > 0 ? esc(t.output_tokens) : ""}</td>
-        <td class="num">${t.tokens_per_second > 0 ? esc(`${t.tokens_per_second.toFixed(0)} tok/s`) : ""}</td></tr>`;
+        <td class="num">${t.tokens_per_second > 0 ? esc(`${t.tokens_per_second.toFixed(0)} tok/s`) : ""}</td></tr>
+        ${open ? `<tr class="req-detail"><td colspan="7">${requestDetail(a)}</td></tr>` : ""}`;
     }).join("")}</tbody></table>`;
 }
 
@@ -500,6 +538,14 @@ document.addEventListener("click", async (e) => {
     state.open.has(d.toggle) ? state.open.delete(d.toggle) : state.open.add(d.toggle);
     state.drawn.models = state.drawn.files = null;
     draw();
+  } else if (d.req) {
+    const key = Number(d.req);
+    state.req = state.req === key ? null : key;
+    draw();
+    if (state.req === key && !state.reqs[key]) {
+      try { state.reqs[key] = await api(`api/request?key=${key}`); } catch (err) { state.reqs[key] = { error: err.message }; }
+      draw();
+    }
   } else if (d.load) {
     b.disabled = true;
     act("api/model", { action: "load", model: d.load }, "Loading… (another loaded model is unloaded first)");

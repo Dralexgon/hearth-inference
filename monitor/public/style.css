@@ -275,6 +275,12 @@ table.list th { text-align: left; font-weight: 600; color: var(--muted); font-si
 table.list td { padding: 7px 14px; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; white-space: nowrap; }
 table.list td.num, table.list th.num { text-align: right; }
 .empty { padding: 18px 14px; color: var(--muted); }
+.req-btn { all: unset; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+.req-btn:focus-visible { outline: 2px solid var(--accent, currentColor); outline-offset: 2px; border-radius: 4px; }
+table.list tr.open td { background: var(--raised); }
+table.list tr.req-detail td { white-space: normal; padding: 12px 14px 16px; }
+tr.req-detail h3 { margin: 14px 0 6px; font-size: 0.85rem; }
+tr.req-detail pre.log { max-height: 420px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Files toolbar, add form, downloads */
 .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }

@@ -38,6 +38,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+from history import DEFAULT_DB, History
 from models_yaml import MODELS_YAML, REGISTER_KINDS, read_yaml, register_model
 
 HERE = Path(__file__).resolve().parent
@@ -649,8 +650,9 @@ def read_swap_config(path, config_dir=None):
 class Swap:
     """llama-swap's state, kept up to date from its event stream (/api/events)."""
 
-    def __init__(self, base):
+    def __init__(self, base, history):
         self.base = base.rstrip("/")
+        self.history = history
         self.lock = threading.Lock()
         self.connected = False
         self.error = None
@@ -658,8 +660,10 @@ class Swap:
         self.inflight = {}  # request id -> entry
         self.listed = ([], 0.0)  # (/v1/models data, time)
         self.act = ([], 0.0)
-        self.who = {}  # finished request id -> app that sent it (from its capture, read once)
+        self.wake = threading.Event()  # a request finished (or llama-swap is back): record it
+        self.tries = {}  # activity id -> failed capture reads
         threading.Thread(target=self._events, daemon=True).start()
+        threading.Thread(target=self._recorder, daemon=True).start()
 
     def _headers(self):
         headers = {"User-Agent": "models-monitor"}
@@ -686,6 +690,7 @@ class Swap:
                 with urllib.request.urlopen(req, timeout=90) as res:
                     with self.lock:
                         self.connected, self.error = True, None
+                    self.wake.set()  # llama-swap may be new: record what it has
                     for raw in res:
                         line = raw.decode("utf-8", "replace").strip()
                         if line.startswith("data:"):
@@ -714,6 +719,7 @@ class Swap:
                     self.inflight.pop(str(data.get("id")), None)
             elif env.get("type") == "activity":
                 self.act = (self.act[0], 0.0)  # a request finished: read the activity again
+                self.wake.set()
 
     def models(self):
         """/v1/models (names, kinds), kept 30 s."""
@@ -739,34 +745,44 @@ class Swap:
                 data = self.request("/api/metrics/activity", timeout=5).get("data", [])
                 data.sort(key=lambda a: a.get("id", 0), reverse=True)
                 data = data[:limit]
-                self._who(data)
                 self.act = (data, time.monotonic())
             except Exception:  # noqa: BLE001
                 pass
         return data
 
-    def _who(self, data):
-        """Which app sent each request: llama-swap's activity has no headers, but its capture of
-        the request does (the User-Agent). A finished request never changes, so each is read once."""
-        for a in data:
-            rid = a.get("id")
-            if rid is None or rid in self.who:
+    def _recorder(self):
+        """Saves each finished request, with its capture, in the history database. Run on every
+        activity event, so it gets there before llama-swap's capture buffer drops it."""
+        while True:
+            self.wake.wait(60)
+            self.wake.clear()
+            try:
+                data = self.request("/api/metrics/activity", timeout=10).get("data", [])
+            except Exception:  # noqa: BLE001  (down: the next event or minute tries again)
                 continue
-            ip = str(a.get("src") or "").removeprefix("ip:") or None
-            headers = None
-            if a.get("has_capture"):
+            for a in sorted(data, key=lambda a: a.get("id", 0)):
                 try:
-                    headers = self.request(f"/api/captures/{rid}", timeout=3).get("req_headers")
-                except Exception:  # noqa: BLE001  (gone, or llama-swap busy: say the IP this time)
-                    pass
-            name = client_name(headers, ip)
-            if headers is not None or not a.get("has_capture"):
-                self.who[rid] = name
-            a["_who"] = name
-        keep = {a.get("id") for a in data}
-        self.who = {k: v for k, v in self.who.items() if k in keep}
-        for a in data:
-            a["who"] = self.who.get(a.get("id")) or a.pop("_who", None)
+                    self._record(a)
+                except Exception as e:  # noqa: BLE001
+                    print(f"history: request {a.get('id')} not saved: {e}", flush=True)
+
+    def _record(self, a):
+        at = parse_time(a.get("timestamp"))
+        if at is None or self.history.has(a, at):
+            return
+        capture = None
+        if a.get("has_capture"):
+            rid = a.get("id")
+            try:
+                capture = self.request(f"/api/captures/{rid}", timeout=10)
+            except Exception:  # noqa: BLE001  (llama-swap busy: try again next time, 3 times)
+                self.tries[rid] = self.tries.get(rid, 0) + 1
+                if self.tries[rid] < 3:
+                    self.wake.set()
+                    return
+            self.tries.pop(rid, None)
+        ip = str(a.get("src") or "").removeprefix("ip:") or None
+        self.history.add(a, at, client_name((capture or {}).get("req_headers"), ip), capture)
 
     def log(self, model, seconds=1.0):
         """The model's recent log: its stream's history, read for a moment."""
@@ -787,7 +803,9 @@ class Swap:
 
 # Which app sent a request, from its User-Agent
 CLIENTS = [(r"^imagegen", "imagegen"), (r"opencode|ai-sdk", "opencode"), (r"^fireside", "Fireside"), (r"^nova", "Nova"),
-           (r"^models-monitor", "Models monitor"), (r"^curl", "curl"), (r"Python-urllib", "a Python script"),
+           (r"^models-monitor", "Models monitor"), (r"^curl", "curl"),
+           (r"aiohttp", "Open WebUI"),  # its only header: Python/3.x aiohttp/3.x
+           (r"Python-urllib", "a Python script"),
            (r"Mozilla", "a browser")]
 
 
@@ -1146,13 +1164,14 @@ class Live:
                 "ram": {"total": mem.get("MemTotal"), "available": mem.get("MemAvailable")},
                 "swap": {"running": bool(swap_pid), "connected": snap["connected"], "error": snap["error"],
                          "url": self.swap.base, "ttl": ttl, "models": models, "inflight": inflight,
+                         "history": self.swap.history.count(),
                          "activity": [{
-                             "id": a.get("id"), "time": parse_time(a.get("timestamp")), "model": a.get("model"), "who": a.get("who"),
-                             "path": a.get("req_path"), "status": a.get("resp_status_code"),
-                             "duration": a.get("duration_ms"),
-                             "tokens": {k: (a.get("tokens") or {}).get(k) for k in
+                             "key": a["key"], "time": a["time"], "model": a["model"], "who": a["who"],
+                             "path": a["path"], "status": a["status"], "duration": a["duration_ms"],
+                             "captured": bool(a["has_capture"]),
+                             "tokens": {k: a[k] for k in
                                         ("input_tokens", "output_tokens", "tokens_per_second", "prompt_per_second")},
-                         } for a in activity]},
+                         } for a in self.swap.history.recent()]},
                 "outside": [{k: v for k, v in p.items() if k != "ppid"} for p in outside],
                 "units": server_units(),
             }
@@ -1296,6 +1315,12 @@ class Handler(SimpleHTTPRequestHandler):
             refresh = "refresh=1" in url.query and access["act"]
             data = self.files.result if (self.files.result and not refresh) else self.files.scan()
             return self._json({**(data if access["full"] else redact(data)), **you})
+        if url.path == "/api/request":
+            if not access["full"]:
+                return self._json({"error": "sign in on the hub to read the requests"}, 403)
+            key = dict(urllib.parse.parse_qsl(url.query)).get("key", "")
+            r = self.swap.history.get(int(key)) if key.isdigit() else None
+            return self._json(r if r else {"error": "no such request"}, 200 if r else 404)
         if url.path == "/api/log":
             if not access["full"]:
                 return self._json({"error": "sign in on the hub to read the logs"}, 403)
@@ -1371,11 +1396,13 @@ def main():
     p.add_argument("--port", type=int, default=8480)
     p.add_argument("--swap", default=os.environ.get("LLAMA_SWAP_URL", "http://127.0.0.1:8094"),
                    help="llama-swap's address (default: http://127.0.0.1:8094)")
+    p.add_argument("--db", default=os.environ.get("MODELS_MONITOR_DB", DEFAULT_DB),
+                   help=f"the requests history, SQLite (default: {DEFAULT_DB})")
     args = p.parse_args()
 
     Handler.files = Files()
     Handler.downloads = Downloads(Handler.files)
-    Handler.swap = Swap(args.swap)
+    Handler.swap = Swap(args.swap, History(args.db))
     Handler.live = Live(Handler.swap)
     Handler.downloads.live = Handler.live
     Handler.port = args.port
