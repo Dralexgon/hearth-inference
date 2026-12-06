@@ -4,7 +4,7 @@
 const $ = (id) => document.getElementById(id);
 const state = {
   live: null, files: null, access: { full: false, act: false },
-  paused: false, modelKind: "all", fileKind: "all", search: "",
+  paused: false, modelKind: "all", modelCensor: "all", fileKind: "all", search: "",
   open: new Set(), logs: {}, drawn: {},
 };
 
@@ -235,6 +235,10 @@ function drawBay() {
 
 const STATE_TEXT = { ready: "Loaded", starting: "Loading", stopping: "Unloading", stopped: "Not loaded", shutdown: "Shut down" };
 
+// Uncensored (abliterated, heretic…) models and files, told apart by their name
+const UNCENSORED = /uncensor|abliterat|heretic|unfilter|nsfw/i;
+const isUncensored = (m) => [m.name, m.id, ...(m.files || [])].some((v) => v && UNCENSORED.test(v));
+
 function fileSize(path) {
   const f = state.files?.files.find((f) => f.path === path || f.links.includes(path));
   return f?.size;
@@ -243,12 +247,16 @@ function fileSize(path) {
 function drawModels() {
   const l = state.live;
   const kinds = [["all", "All"], ["text", "Text"], ["image", "Image"]];
-  once("model-kinds", state.modelKind, () => {
+  const censors = [["all", "All"], ["uncensored", "Uncensored"], ["censored", "Censored"]];
+  once("model-kinds", [state.modelKind, state.modelCensor], () => {
     $("model-kinds").innerHTML = kinds.map(([k, t]) => `<button type="button" data-kind="${k}" aria-pressed="${state.modelKind === k}">${t}</button>`).join("");
+    $("model-censor").innerHTML = censors.map(([k, t]) => `<button type="button" data-censor="${k}" aria-pressed="${state.modelCensor === k}">${t}</button>`).join("");
   });
   const order = { ready: 0, starting: 0, stopping: 1, stopped: 2 };
-  const models = l.swap.models.filter((m) => state.modelKind === "all" || m.kind === state.modelKind)
-    .sort((a, b) => (order[a.state] ?? 3) - (order[b.state] ?? 3) || a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
+  const models = l.swap.models.filter((m) => (state.modelKind === "all" || m.kind === state.modelKind)
+      && (state.modelCensor === "all" || isUncensored(m) === (state.modelCensor === "uncensored")))
+    .sort((a, b) => (order[a.state] ?? 3) - (order[b.state] ?? 3) || a.kind.localeCompare(b.kind)
+      || isUncensored(b) - isUncensored(a) || a.name.localeCompare(b.name));
   $("models-count").textContent = `${l.swap.models.filter((m) => m.state !== "stopped").length} loaded of ${l.swap.models.length}`;
   const sig = [models.map((m) => [m.id, m.state, m.in_use, Math.round(m.process?.vram / 2 ** 24 || 0), m.process?.cpu > 5]),
     [...state.open].filter((k) => k.startsWith("m:")), state.logs, !!state.files, state.access.act];
@@ -294,7 +302,7 @@ function drawModels() {
       return `<div class="row">
         <div class="row__head"><span class="dot" data-state="${dot}" title="${esc(STATE_TEXT[m.state] || m.state)}"></span>
           <button class="row__title" type="button" data-toggle="${esc(key)}" aria-expanded="${open}">
-            <b>${esc(m.name)}</b> ${tag(m.kind === "image" ? "image" : "text", m.kind === "image" ? "sky" : "violet")}
+            <b>${esc(m.name)}</b> ${tag(m.kind === "image" ? "image" : "text", m.kind === "image" ? "sky" : "violet")}${isUncensored(m) ? tag("uncensored", "rose") : ""}
             <small>${esc(m.id)}</small></button>
           <span class="row__side">${esc(waiting && m.state === "stopped" ? "Waiting for the GPU" : STATE_TEXT[m.state] || m.state)}${side ? `<br>${esc(side)}` : ""}</span>
           <span class="row__actions">${btn}</span></div>${body}</div>`;
@@ -372,6 +380,7 @@ function drawFiles(force = false) {
       const tags = [tag(KIND_LABEL[f.kind] || f.kind, f.kind === "lora" ? "amber" : "")];
       if (f.family) tags.push(tag(f.family, "sky"));
       if (f.quant) tags.push(tag(f.quant));
+      if (UNCENSORED.test(f.file)) tags.push(tag("uncensored", "rose"));
       if (f.broken) tags.push(tag("unreadable", "rose"));
       const used = usedBy(f).map((u) => tag(u.text, u.tone)).join("");
       return `<div class="row">
@@ -506,6 +515,9 @@ document.addEventListener("click", async (e) => {
     draw();
   } else if (d.kind) {
     state.modelKind = d.kind;
+    draw();
+  } else if (d.censor) {
+    state.modelCensor = d.censor;
     draw();
   } else if (d.fkind) {
     state.fileKind = d.fkind;
