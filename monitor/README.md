@@ -1,6 +1,6 @@
 # Models monitor
 
-A local page for my AI models (part of [alex-inference](../README.md)): what holds the GPU right
+A local page for my AI models (part of [hearth-inference](../README.md)): what holds the GPU right
 now, what waits for it, and every model file on disk. The models are run by
 [llama-swap](https://github.com/mostlygeek/llama-swap), one at a time (text models on `llama-server`, image models on `sd-server` from stable-diffusion.cpp), so
 two apps can't fill the VRAM at once.

@@ -1,6 +1,6 @@
-# alex-inference
+# hearth-inference
 
-Everything that runs AI models on my PC, in one place: the weights, the server that loads them
+The hearth the apps (Fireside, Nova, imagegen...) gather around: everything that runs AI models on my PC, in one place: the weights, the server that loads them
 and the page that watches it. Apps (Fireside, Nova, imagegen, opencode, Open WebUI, the Funnel)
 only talk to it over HTTP.
 
@@ -9,7 +9,7 @@ only talk to it over HTTP.
   llama.cpp's `llama-server`, image models on stable-diffusion.cpp's `sd-server`, both on ROCm.
 - `module.nix`: the NixOS module (packages + the `llama-swap` user service, and the macros the
   model list uses: `${llm}`, `${sd}`, `${zimage}`, `${models}`, `${images}`, with the Nix store
-  paths). The dotfiles' `nixos/modules/llm.nix` imports it through the `alex-inference` flake
+  paths). The dotfiles' `nixos/modules/llm.nix` imports it through the `hearth-inference` flake
   input (`git+file`, so only committed files count).
 - `config/models.yaml`: the model list: id, file and flags. llama-swap reads it live from this
   checkout (`-config-dir` + `-watch-config`): saving it reloads the list, no rebuild. A broken
@@ -32,7 +32,7 @@ only talk to it over HTTP.
   flags there afterwards (`--ctx-size`...).
 - By hand: put the file in `models/` (or `image-models/<kind>/`) and add its entry to
   `config/models.yaml`. It's live as soon as the file is saved; commit when it's good.
-- A rebuild (`nix flake update alex-inference --flake ~/dotfiles`, then rebuild the dotfiles) is
+- A rebuild (`nix flake update hearth-inference --flake ~/dotfiles`, then rebuild the dotfiles) is
   only for `module.nix`: the binaries, the macros, the service.
 
 Get GGUFs from Hugging Face: a blob copied out of Ollama's store can fail in llama.cpp.

@@ -4,7 +4,7 @@
 Run:  python3 server.py [--port 8480] [--swap http://127.0.0.1:8094]
 Then open http://localhost:8480
 
-The models run in llama-swap (alex-inference, the repo this folder is in): one model in the VRAM
+The models run in llama-swap (hearth-inference, the repo this folder is in): one model in the VRAM
 at a time, loaded on demand. This page shows
   - the GPU (amdgpu sysfs) and what each process holds in its VRAM (DRM fdinfo)
   - llama-swap's models, their state, and the requests in flight or waiting (its event stream)
@@ -44,7 +44,7 @@ UID = os.getuid()
 PAGE = os.sysconf("SC_PAGE_SIZE")
 TICKS = os.sysconf("SC_CLK_TCK")
 
-INFERENCE = HERE.parent                              # alex-inference, this folder's repo
+INFERENCE = HERE.parent                              # hearth-inference, this folder's repo
 LLM_ROOTS = [HOME / "dev/ai"]                        # .gguf files, anywhere below
 IMAGE_ROOT = INFERENCE / "image-models"              # image models, one folder per kind
 LLM_DOWNLOADS = INFERENCE / "models"

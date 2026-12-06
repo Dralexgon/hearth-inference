@@ -1,13 +1,13 @@
-# alex-inference: local inference for the whole PC: llama-swap on 127.0.0.1:8094, text models on llama.cpp's
+# hearth-inference: local inference for the whole PC: llama-swap on 127.0.0.1:8094, text models on llama.cpp's
 # llama-server (ROCm), image models on stable-diffusion.cpp's sd-server (ROCm). Imported by the
-# dotfiles' nixos/modules/llm.nix through the `alex-inference` flake input. The model list is
+# dotfiles' nixos/modules/llm.nix through the `hearth-inference` flake input. The model list is
 # config/models.yaml, read live from the checkout.
 { lib, pkgs, username, ... }:
 
 let
   home = "/home/${username}";
   # The live checkout, not the store copy: the weights aren't in git.
-  root = "${home}/dev/ai/alex-inference";
+  root = "${home}/dev/ai/hearth-inference";
   models = "${root}/models";
   # Image models, one folder per kind (checkpoints/, diffusion_models/, text_encoders/, vae/, loras/, upscale_models/)
   images = "${root}/image-models";
