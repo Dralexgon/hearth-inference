@@ -1,5 +1,5 @@
 # Every model llama-swap serves, by id (what apps ask for). Edit, commit, then
-# `nix flake update llama --flake ~/dotfiles` and rebuild (see README.md).
+# `nix flake update alex-inference --flake ~/dotfiles` and rebuild (see README.md).
 #   llm <name> <file in models/> <extra llama-server flags>
 #   image <name> <sd-server flags>   (files in image-models/)
 { llm, image, zimage, models, images }:

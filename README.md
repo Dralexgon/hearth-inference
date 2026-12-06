@@ -1,4 +1,4 @@
-# llama
+# alex-inference
 
 Everything that runs AI models on my PC, in one place: the weights and the server that loads
 them. Apps (Fireside, Nova, imagegen, opencode, Open WebUI, the Funnel) only talk to it over HTTP.
@@ -7,7 +7,7 @@ them. Apps (Fireside, Nova, imagegen, opencode, Open WebUI, the Funnel) only tal
   one port, one model in the VRAM at a time, unloaded after 10 min idle. Text models run on
   llama.cpp's `llama-server`, image models on stable-diffusion.cpp's `sd-server`, both on ROCm.
 - `module.nix`: the NixOS module (packages + the `llama-swap` user service). The dotfiles'
-  `nixos/modules/llm.nix` imports it through the `llama` flake input (`git+file`, so only
+  `nixos/modules/llm.nix` imports it through the `alex-inference` flake input (`git+file`, so only
   committed files count).
 - `models.nix`: the model list: id, file and flags. Text models keep 4 GiB of VRAM free
   (`--fit-target 4096`): above ~15.4 GB used, Hyprland crashes.
@@ -21,7 +21,7 @@ them. Apps (Fireside, Nova, imagegen, opencode, Open WebUI, the Funnel) only tal
 
 1. Put the file in `models/` (or `image-models/<kind>/`), or use **Add model** in models-monitor.
 2. Add it to `models.nix`, then commit.
-3. `nix flake update llama --flake ~/dotfiles`, then rebuild the dotfiles.
+3. `nix flake update alex-inference --flake ~/dotfiles`, then rebuild the dotfiles.
 
 Get GGUFs from Hugging Face: a blob copied out of Ollama's store can fail in llama.cpp.
 
