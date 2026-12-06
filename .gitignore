@@ -1,0 +1,5 @@
+models/
+image-models/
+*.gguf
+*.safetensors
+*.part
