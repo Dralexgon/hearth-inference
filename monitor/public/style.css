@@ -130,28 +130,36 @@ header {
     repeating-linear-gradient(90deg, transparent 0 calc(100% / 16 - 1px), color-mix(in srgb, var(--line) 80%, transparent) calc(100% / 16 - 1px) calc(100% / 16)),
     var(--raised);
 }
+/* Each block is tinted like a portal tile: a soft gradient of its hue over the surface, text in the readable shade */
 .seg {
-  --c: var(--slate);
+  --c: var(--slate); --c-fg: var(--slate-fg);
   position: relative; min-width: 3px; display: flex; flex-direction: column; justify-content: center;
   padding: 0 10px; overflow: hidden; white-space: nowrap;
-  background: var(--c); color: #fff;
-  border-right: 2px solid var(--surface);
+  background:
+    linear-gradient(to bottom right, color-mix(in srgb, var(--c) 38%, transparent), color-mix(in srgb, var(--c) 14%, transparent)),
+    var(--surface);
+  color: var(--c-fg);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--c) 45%, transparent);
+  border-right: 2px solid var(--raised);
   transition: flex-basis 600ms var(--ease-smooth);
 }
 .seg b { font-weight: 650; font-size: 0.95rem; overflow: hidden; text-overflow: ellipsis; }
 .seg small { font-size: 0.75rem; opacity: 0.85; font-variant-numeric: tabular-nums; }
-.seg[data-role="text"]    { --c: var(--violet); }
-.seg[data-role="image"]   { --c: var(--sky); }
-.seg[data-role="outside"] { --c: var(--amber); }
-.seg[data-role="desktop"] { --c: var(--teal); }
+.seg[data-role="text"]    { --c: var(--violet); --c-fg: var(--violet-fg); }
+.seg[data-role="image"]   { --c: var(--sky); --c-fg: var(--sky-fg); }
+.seg[data-role="outside"] { --c: var(--amber); --c-fg: var(--amber-fg); }
+.seg[data-role="desktop"] { --c: var(--teal); --c-fg: var(--teal-fg); }
 .seg[data-role="driver"]  {
-  --c: transparent; color: var(--muted);
+  --c: transparent; color: var(--muted); box-shadow: none;
   background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--slate) 35%, transparent) 0 6px, transparent 6px 12px);
 }
 .seg[data-role="limit"] { display: none; }
-.seg.loading { background-image: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.25), transparent); background-size: 200% 100%; }
+.seg.loading::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--c) 30%, transparent), transparent) 0 0 / 200% 100%;
+}
 @media (prefers-reduced-motion: no-preference) {
-  .seg.loading { animation: sweep 1.4s linear infinite; }
+  .seg.loading::after { animation: sweep 1.4s linear infinite; }
 }
 @keyframes sweep { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 
@@ -209,6 +217,10 @@ h2 small { color: var(--muted); font-weight: 500; font-size: 0.85rem; margin-lef
 .rows { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
 .row { border-top: 1px solid var(--line); }
 .row:first-child { border-top: 0; }
+/* A model row carries its kind's hue faintly, like a portal tile (text violet, image sky) */
+.row[data-tint] { background: linear-gradient(to right, color-mix(in srgb, var(--c) 12%, transparent), transparent 45%); }
+.row[data-tint="violet"] { --c: var(--violet); }
+.row[data-tint="sky"] { --c: var(--sky); }
 .row__head {
   display: grid; grid-template-columns: 14px minmax(0, 1fr) auto auto; align-items: center; gap: 12px;
   padding: 10px 14px;

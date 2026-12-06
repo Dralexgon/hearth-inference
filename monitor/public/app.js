@@ -299,7 +299,7 @@ function drawModels() {
             : `<button class="btn btn-small" data-log="${esc(m.id)}">Show the log</button>`}` : ""}
         </div>`;
       }
-      return `<div class="row">
+      return `<div class="row" data-tint="${m.kind === "image" ? "sky" : "violet"}">
         <div class="row__head"><span class="dot" data-state="${dot}" title="${esc(STATE_TEXT[m.state] || m.state)}"></span>
           <button class="row__title" type="button" data-toggle="${esc(key)}" aria-expanded="${open}">
             <b>${esc(m.name)}</b> ${tag(m.kind === "image" ? "image" : "text", m.kind === "image" ? "sky" : "violet")}${isUncensored(m) ? tag("uncensored", "rose") : ""}
