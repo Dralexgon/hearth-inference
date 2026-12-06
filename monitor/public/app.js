@@ -309,12 +309,13 @@ function drawRequests() {
   const rows = state.live.swap.activity;
   if (!rows.length) { $("requests").innerHTML = `<p class="empty">No request since llama-swap started.</p>`; return; }
   const name = (id) => state.live.swap.models.find((m) => m.id === id)?.name || id;
-  $("requests").innerHTML = `<table class="list"><thead><tr><th>When</th><th>Model</th><th>What</th>
+  $("requests").innerHTML = `<table class="list"><thead><tr><th>When</th><th>Who</th><th>Model</th><th>What</th>
     <th class="num">Took</th><th class="num">Tokens out</th><th class="num">Speed</th></tr></thead><tbody>
     ${rows.map((a) => {
       const ok = a.status >= 200 && a.status < 300;
       const t = a.tokens || {};
       return `<tr><td>${esc(a.time ? new Date(a.time * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "?")}</td>
+        <td>${esc(a.who || "?")}</td>
         <td>${esc(name(a.model))}</td>
         <td>${esc(action(a.path))}${ok ? "" : ` ${tag(a.status === 502 ? "cut" : `error ${a.status}`, "rose")}`}</td>
         <td class="num">${esc(duration((a.duration || 0) / 1000))}</td>

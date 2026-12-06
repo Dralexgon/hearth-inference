@@ -761,6 +761,7 @@ class Swap:
         self.inflight = {}  # request id -> entry
         self.listed = ([], 0.0)  # (/v1/models data, time)
         self.act = ([], 0.0)
+        self.who = {}  # finished request id -> app that sent it (from its capture, read once)
         threading.Thread(target=self._events, daemon=True).start()
 
     def _headers(self):
@@ -841,10 +842,34 @@ class Swap:
                 data = self.request("/api/metrics/activity", timeout=5).get("data", [])
                 data.sort(key=lambda a: a.get("id", 0), reverse=True)
                 data = data[:limit]
+                self._who(data)
                 self.act = (data, time.monotonic())
             except Exception:  # noqa: BLE001
                 pass
         return data
+
+    def _who(self, data):
+        """Which app sent each request: llama-swap's activity has no headers, but its capture of
+        the request does (the User-Agent). A finished request never changes, so each is read once."""
+        for a in data:
+            rid = a.get("id")
+            if rid is None or rid in self.who:
+                continue
+            ip = str(a.get("src") or "").removeprefix("ip:") or None
+            headers = None
+            if a.get("has_capture"):
+                try:
+                    headers = self.request(f"/api/captures/{rid}", timeout=3).get("req_headers")
+                except Exception:  # noqa: BLE001  (gone, or llama-swap busy: say the IP this time)
+                    pass
+            name = client_name(headers, ip)
+            if headers is not None or not a.get("has_capture"):
+                self.who[rid] = name
+            a["_who"] = name
+        keep = {a.get("id") for a in data}
+        self.who = {k: v for k, v in self.who.items() if k in keep}
+        for a in data:
+            a["who"] = self.who.get(a.get("id")) or a.pop("_who", None)
 
     def log(self, model, seconds=1.0):
         """The model's recent log: its stream's history, read for a moment."""
@@ -1223,7 +1248,7 @@ class Live:
                 "swap": {"running": bool(swap_pid), "connected": snap["connected"], "error": snap["error"],
                          "url": self.swap.base, "ttl": ttl, "models": models, "inflight": inflight,
                          "activity": [{
-                             "id": a.get("id"), "time": parse_time(a.get("timestamp")), "model": a.get("model"),
+                             "id": a.get("id"), "time": parse_time(a.get("timestamp")), "model": a.get("model"), "who": a.get("who"),
                              "path": a.get("req_path"), "status": a.get("resp_status_code"),
                              "duration": a.get("duration_ms"),
                              "tokens": {k: (a.get("tokens") or {}).get(k) for k in

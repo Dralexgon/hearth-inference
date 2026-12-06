@@ -19,7 +19,8 @@ two apps can't fill the VRAM at once.
 - **Models in llama-swap**: every model in its config (the Nix-made base and `config/models.yaml`,
   macros expanded), text or image, with its state, its command
   line, **Load** / **Unload** and its log.
-- **Last requests**: llama-swap's activity: model, app, tokens, speed, duration.
+- **Last requests**: llama-swap's activity: who sent it (the app, from the User-Agent in llama-swap's
+  capture of the request, read once per request), model, tokens, speed, duration.
 - **Files on disk**: every `.gguf` under `~/dev/ai`, and the image models in
   `image-models/` (checkpoints, diffusion models, text encoders, VAEs, LoRAs, upscalers).
   GGUF headers give parameters, quant, context, layers, chat template and all the metadata;
