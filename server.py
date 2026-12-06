@@ -4,7 +4,7 @@
 Run:  python3 server.py [--port 8480] [--swap http://127.0.0.1:8094]
 Then open http://localhost:8480
 
-The models run in llama-swap (`llm.nix` in ~/dotfiles): one model in the VRAM at a time, loaded
+The models run in llama-swap (~/dev/ai/llama): one model in the VRAM at a time, loaded
 on demand. This page shows
   - the GPU (amdgpu sysfs) and what each process holds in its VRAM (DRM fdinfo)
   - llama-swap's models, their state, and the requests in flight or waiting (its event stream)
@@ -43,7 +43,7 @@ PAGE = os.sysconf("SC_PAGE_SIZE")
 TICKS = os.sysconf("SC_CLK_TCK")
 
 LLM_ROOTS = [HOME / "dev/ai"]                        # .gguf files, anywhere below
-IMAGE_ROOT = HOME / "dev/ai/image-models"            # image models, one folder per kind
+IMAGE_ROOT = HOME / "dev/ai/llama/image-models"      # image models, one folder per kind
 LLM_DOWNLOADS = HOME / "dev/ai/llama/models"
 # Image folders: folder name -> kind shown on the page (and where a download of that kind goes)
 IMAGE_KINDS = {"checkpoints": "checkpoint", "diffusion_models": "diffusion", "unet": "diffusion",

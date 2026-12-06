@@ -254,7 +254,7 @@ function drawModels() {
     [...state.open].filter((k) => k.startsWith("m:")), state.logs, !!state.files, state.access.act];
   once("models", sig, () => {
     if (!models.length) {
-      $("models").innerHTML = `<p class="empty">${l.swap.running ? "No model of this kind in llama-swap's config (llm.nix in ~/dotfiles)." : "llama-swap is not running."}</p>`;
+      $("models").innerHTML = `<p class="empty">${l.swap.running ? "No model of this kind in llama-swap's config (models.nix in ~/dev/ai/llama)." : "llama-swap is not running."}</p>`;
       return;
     }
     $("models").innerHTML = models.map((m) => {
