@@ -1,8 +1,8 @@
 # hearth-inference
 
-The hearth the apps (Fireside, Nova, imagegen...) gather around: everything that runs AI models on my PC, in one place: the weights, the server that loads them
-and the page that watches it. Apps (Fireside, Nova, imagegen, opencode, Open WebUI, the Funnel)
-only talk to it over HTTP.
+Everything that runs AI models on my PC, in one place: the weights, the server that loads them
+and the page that watches it. It's the hearth the apps (Fireside, Nova, imagegen, opencode, Open
+WebUI, the Funnel) gather around: they only talk to it over HTTP.
 
 - **llama-swap** on `127.0.0.1:8094` (OpenAI-compatible API, web UI at `/ui/`): every model behind
   one port, one model in the VRAM at a time, unloaded after 10 min idle. Text models run on
