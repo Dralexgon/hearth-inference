@@ -3,3 +3,4 @@ image-models/
 *.gguf
 *.safetensors
 *.part
+config/.models.yaml.lock

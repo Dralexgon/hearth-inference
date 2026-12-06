@@ -61,3 +61,9 @@ models:
     cmd: ${sd} -m ${images}/checkpoints/waiIllustriousSDXL_v170.safetensors --steps 28 --cfg-scale 6 --sampling-method euler_a
     checkEndpoint: /sdapi/v1/sd-models
     metadata: {kind: image}
+
+  # Added automatically
+  ternary-bonsai-2.5-27b-q2-0:
+    name: "Ternary-Bonsai-2.5-27B-Q2_0"
+    cmd: ${llm} -m ${models}/Ternary-Bonsai-2.5-27B-Q2_0.gguf
+    metadata: {kind: text}
