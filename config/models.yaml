@@ -12,6 +12,11 @@
 # Every image model needs `checkEndpoint: /sdapi/v1/sd-models` (sd-server has no /health) and
 # `metadata: {kind: image}` (imagegen and Fireside list those); text models get `{kind: text}`.
 # Keep each cmd on one line: models-monitor reads this file without a YAML library.
+#
+# Auto-add (models-autoadd, in module.nix): a text .gguf dropped in models/ or an SDXL checkpoint in
+# image-models/checkpoints/ that no entry uses gets a default entry at the end, marked
+# "# Added automatically": tune it in place. Entries are never removed (the monitor tags one whose
+# file is gone). To keep a file out, delete its entry and add a line `# ignore: <file name>`.
 models:
   qwen3.8-9b:
     name: Qwen 3.8 9B

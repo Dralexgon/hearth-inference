@@ -96,4 +96,23 @@ in
       Restart = "on-failure";
     };
   };
+
+  # Auto-add: a model file dropped in models/ (text .gguf) or image-models/checkpoints/ (SDXL)
+  # gets a default entry at the end of config/models.yaml, marked "# Added automatically".
+  # Entries are never removed; an `# ignore: <file name>` line keeps a file out. Runs at login
+  # and whenever one of these folders changes (it waits for a file still being copied).
+  systemd.user.services.models-autoadd = {
+    description = "Add new model files to llama-swap's list (config/models.yaml)";
+    wantedBy = [ "default.target" ];
+    path = [ pkgs.llama-swap ]; # llama-swap -validate checks each new list
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${pkgs.python3}/bin/python3 ${root}/monitor/models_yaml.py --scan"
+        + " --swap-config ${swapConfig false}";
+    };
+  };
+  systemd.user.paths.models-autoadd = {
+    wantedBy = [ "default.target" ];
+    pathConfig.PathChanged = [ models "${images}/checkpoints" ];
+  };
 }

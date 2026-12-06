@@ -38,6 +38,8 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+from models_yaml import MODELS_YAML, REGISTER_KINDS, read_yaml, register_model
+
 HERE = Path(__file__).resolve().parent
 HOME = Path.home()
 UID = os.getuid()
@@ -48,7 +50,6 @@ INFERENCE = HERE.parent                              # hearth-inference, this fo
 LLM_ROOTS = [HOME / "dev/ai"]                        # .gguf files, anywhere below
 IMAGE_ROOT = INFERENCE / "image-models"              # image models, one folder per kind
 LLM_DOWNLOADS = INFERENCE / "models"
-MODELS_YAML = INFERENCE / "config/models.yaml"       # llama-swap's model list, read live by it
 # Image folders: folder name -> kind shown on the page (and where a download of that kind goes)
 IMAGE_KINDS = {"checkpoints": "checkpoint", "diffusion_models": "diffusion", "unet": "diffusion",
                "text_encoders": "encoder", "clip": "encoder", "vae": "vae", "loras": "lora",
@@ -524,7 +525,8 @@ class Downloads:
             d["state"] = "done"
             if d["register"]:
                 try:
-                    d["model_id"] = register_model(d["_first"], d["kind"], self.live.swap_argv if self.live else [])
+                    base = arg_value(self.live.swap_argv if self.live else [], "--config", "-config")
+                    d["model_id"] = register_model(d["_first"], d["kind"], base)
                 except (ValueError, OSError, subprocess.SubprocessError) as e:
                     d["register_error"] = str(e)
         except Exception as e:  # noqa: BLE001
@@ -613,53 +615,6 @@ def parse_time(s):
         return None
 
 
-def _yaml_scalar(val):
-    val = re.sub(r"\s+#.*$", "", val.strip())  # an inline comment
-    if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
-        val = val[1:-1]
-    return val
-
-
-def _read_yaml(path):
-    """The two levels of llama-swap's config this page needs, without a YAML library:
-    {top key: scalar or {key: {field: scalar}}}. Fields are one line each (`cmd: ...`); a folded
-    or multi-line scalar is joined with spaces."""
-    out, top, current, field = {}, None, None, None
-    try:
-        lines = Path(path).read_text().splitlines()
-    except OSError:
-        return {}
-    for line in lines:
-        if not line.strip() or line.lstrip().startswith("#") or line.startswith(("%", "---")):
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        if indent == 0:
-            m = re.match(r"^([^\s:#][^:]*):\s*(.*)$", line)
-            top, current, field = (m[1].strip("'\""), None, None) if m else (None, None, None)
-            if m:
-                out[top] = _yaml_scalar(m[2]) if m[2].strip() else {}
-            continue
-        if top is None or not isinstance(out.get(top), dict):
-            continue
-        if indent == 2 and (m := re.match(r"^  ([^\s:#][^:]*):\s*(.*)$", line)):
-            key, val = m[1].strip("'\""), _yaml_scalar(m[2])
-            if top == "macros":
-                out[top][key] = "" if val in (">", ">-", "|", "|-") else val
-                current, field = key, None
-            else:
-                out[top][key], current, field = {}, key, None
-        elif current and indent == 4 and top != "macros" and (m := re.match(r"^    (\w+):\s*(.*)$", line)):
-            field = m[1]
-            val = _yaml_scalar(m[2])
-            out[top][current][field] = "" if val in (">", ">-", "|", "|-") else val
-        elif current and indent > (2 if top == "macros" else 4):  # the rest of a long scalar
-            if top == "macros":
-                out[top][current] = (out[top][current] + " " + line.strip()).strip()
-            elif field:
-                out[top][current][field] = (out[top][current][field] + " " + line.strip()).strip()
-    return out
-
-
 def expand_macros(text, macros):
     """llama-swap's ${name} macros (a macro may use another); ${PORT} and ${env.*} stay."""
     for _ in range(5):
@@ -674,12 +629,12 @@ def read_swap_config(path, config_dir=None):
     """{model id: {"cmd": ..., "ttl": ...}} and the global TTL, out of llama-swap's config (the
     one Nix writes: settings and macros) and the *.yaml files of its -config-dir (the models,
     config/models.yaml). Macros are expanded in each cmd."""
-    base = _read_yaml(path) if path else {}
+    base = read_yaml(path) if path else {}
     models = dict(base.get("models") or {}) if isinstance(base.get("models"), dict) else {}
     macros = dict(base.get("macros") or {}) if isinstance(base.get("macros"), dict) else {}
     if config_dir and Path(config_dir).is_dir():
         for f in sorted(Path(config_dir).glob("*.y*ml")):
-            extra = _read_yaml(f)
+            extra = read_yaml(f)
             if isinstance(extra.get("macros"), dict):
                 macros.update(extra["macros"])
             if isinstance(extra.get("models"), dict):
@@ -689,64 +644,6 @@ def read_swap_config(path, config_dir=None):
             cfg["cmd"] = expand_macros(cfg["cmd"], macros)
     ttl = base.get("globalTTL", "0")
     return models, int(ttl) if isinstance(ttl, str) and ttl.isdigit() else 0
-
-
-# Adding a downloaded model to llama-swap: a new entry at the end of config/models.yaml, written
-# only once `llama-swap -validate` accepts it (llama-swap then reloads the file by itself).
-REGISTER_KINDS = {"llm", "checkpoint"}
-SAFE_NAME = re.compile(r"^[\w.+-]+$")
-
-
-def model_id(filename):
-    stem = re.sub(r"(-\d{5}-of-\d{5})?\.(gguf|safetensors)$", "", filename, flags=re.I)
-    return re.sub(r"[^a-z0-9.]+", "-", stem.lower()).strip("-.") or "model"
-
-
-def register_model(filename, kind, swap_argv):
-    """Adds the file to config/models.yaml. Returns the new model's id, or raises ValueError."""
-    if kind not in REGISTER_KINDS:
-        raise ValueError("only text models and SDXL checkpoints can be added on their own")
-    if "mmproj" in filename.lower():
-        raise ValueError("an mmproj (a model's eyes) goes in its model's cmd, as --mmproj")
-    if not SAFE_NAME.match(filename):
-        raise ValueError("the file name has characters models.yaml would need quoted: add it by hand")
-    try:
-        text = MODELS_YAML.read_text()
-    except OSError as e:
-        raise ValueError(f"can't read {MODELS_YAML}: {e}") from None
-    tops = [l for l in text.splitlines() if re.match(r"^[^\s#]", l)]
-    if not tops or not tops[-1].startswith("models:"):
-        raise ValueError("models.yaml doesn't end with its models: list, add it by hand")
-    folder = "${models}" if kind == "llm" else "${images}/checkpoints"
-    if f"{folder}/{filename}" in text:
-        raise ValueError("already in models.yaml")
-    existing = set(_read_yaml(MODELS_YAML).get("models") or {})
-    base_id = mid = model_id(filename)
-    n = 2
-    while mid in existing:
-        mid, n = f"{base_id}-{n}", n + 1
-    stem = re.sub(r"(-\d{5}-of-\d{5})?\.(gguf|safetensors)$", "", filename, flags=re.I)
-    if kind == "llm":
-        entry = (f"  {mid}:\n    name: {json.dumps(stem)}\n    cmd: ${{llm}} -m {folder}/{filename}\n"
-                 f"    metadata: {{kind: text}}\n")
-    else:
-        entry = (f"  {mid}:\n    name: {json.dumps(stem)}\n    cmd: ${{sd}} -m {folder}/{filename}\n"
-                 f"    checkEndpoint: /sdapi/v1/sd-models\n    metadata: {{kind: image}}\n")
-    new = text.rstrip("\n") + "\n\n  # Added by models-monitor\n" + entry
-    # Checked in a folder of its own (not config/: llama-swap watches it), then swapped in at once
-    with tempfile.TemporaryDirectory(prefix="models-monitor-") as tmp_dir:
-        (Path(tmp_dir) / "models.yaml").write_text(new)
-        base = arg_value(swap_argv or [], "--config", "-config")
-        exe = shutil.which("llama-swap")
-        if base and exe:
-            res = subprocess.run([exe, "-validate", "-config", base, "-config-dir", tmp_dir],
-                                 capture_output=True, text=True, timeout=20)
-            if res.returncode:
-                raise ValueError("llama-swap refused it: " + (res.stderr or res.stdout).strip()[:300])
-    tmp = MODELS_YAML.parent / ".models.yaml.part"
-    tmp.write_text(new)
-    os.replace(tmp, MODELS_YAML)
-    return mid
 
 
 class Swap:
@@ -1207,6 +1104,8 @@ class Live:
                     "unload_at": idle_since + model_ttl if (state == "ready" and model_ttl and idle_since
                                                             and mid not in busy) else None,
                     "argv": argv, "files": files,
+                    # entries are never removed on their own: a file deleted or renamed shows here
+                    "missing": [f for f in files if not os.path.exists(f)],
                     "process": {k: proc[k] for k in ("pid", "port", "rss", "cpu", "vram", "gtt", "started")} if proc else None,
                 })
 

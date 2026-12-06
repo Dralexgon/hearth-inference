@@ -27,11 +27,16 @@ WebUI, the Funnel) gather around: they only talk to it over HTTP.
 
 ## Add or change a model
 
-- **Add model** in the monitor: downloads the file and, for a text model or an SDXL checkpoint,
-  adds its entry to `config/models.yaml` (checked with `llama-swap -validate` first). Tune its
-  flags there afterwards (`--ctx-size`...).
-- By hand: put the file in `models/` (or `image-models/<kind>/`) and add its entry to
-  `config/models.yaml`. It's live as soon as the file is saved; commit when it's good.
+- **Drop the file in**: a text `.gguf` in `models/` or an SDXL checkpoint in
+  `image-models/checkpoints/` gets a default entry at the end of `config/models.yaml` on its own
+  (the `models-autoadd` user service, watching those folders; `monitor/models_yaml.py --dry-run`
+  shows what it would add). Each new list is checked with `llama-swap -validate` first. Tune the
+  entry in place afterwards (`--ctx-size`, `--mmproj`...). Entries are never removed: delete one
+  by hand, and add `# ignore: <file name>` to `models.yaml` if the file stays, or it comes back.
+- **Add model** in the monitor: downloads the file (same entry when done).
+- By hand: anything made of several files (the image models: diffusion model + text encoder +
+  VAE) gets its entry written in `config/models.yaml`. It's live as soon as the file is saved;
+  commit when it's good.
 - A rebuild (`nix flake update hearth-inference --flake ~/dotfiles`, then rebuild the dotfiles) is
   only for `module.nix`: the binaries, the macros, the service.
 

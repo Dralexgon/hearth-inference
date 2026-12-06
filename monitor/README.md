@@ -18,7 +18,8 @@ two apps can't fill the VRAM at once.
   busy, temperature, power, shared memory and RAM come from the amdgpu sysfs.
 - **Models in llama-swap**: every model in its config (the Nix-made base and `config/models.yaml`,
   macros expanded), text or image, with its state, its command
-  line, **Load** / **Unload** and its log.
+  line, **Load** / **Unload** and its log. An entry whose file isn't on disk any more is tagged
+  **file missing** (entries are never removed on their own).
 - **Last requests**: llama-swap's activity: who sent it (the app, from the User-Agent in llama-swap's
   capture of the request, read once per request), model, tokens, speed, duration.
 - **Files on disk**: every `.gguf` under `~/dev/ai`, and the image models in
@@ -32,7 +33,8 @@ two apps can't fill the VRAM at once.
   llama-swap (**Add it to llama-swap**, ticked by default): a new entry at the end of
   `config/models.yaml` with the shared flags, checked with `llama-swap -validate` before it's
   written, and llama-swap reloads it by itself. Other image files (diffusion models, encoders,
-  VAEs) need a hand-written line there. Progress, speed
+  VAEs) need a hand-written line there. A file put in those folders another way is added the
+  same way by the `models-autoadd` service (`models_yaml.py`, shared with this page). Progress, speed
   and time left are shown. A split model (`-00001-of-00003.gguf`) brings all its parts. The file is
   written as `.part` until complete: **Stop** keeps it, and the same link given again resumes it.
   It checks the disk space first, and sends `~/.cache/huggingface/token` to Hugging Face when there

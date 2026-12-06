@@ -258,7 +258,7 @@ function drawModels() {
     .sort((a, b) => (order[a.state] ?? 3) - (order[b.state] ?? 3) || a.kind.localeCompare(b.kind)
       || isUncensored(b) - isUncensored(a) || a.name.localeCompare(b.name));
   $("models-count").textContent = `${l.swap.models.filter((m) => m.state !== "stopped").length} loaded of ${l.swap.models.length}`;
-  const sig = [models.map((m) => [m.id, m.state, m.in_use, Math.round(m.process?.vram / 2 ** 24 || 0), m.process?.cpu > 5]),
+  const sig = [models.map((m) => [m.id, m.state, m.in_use, m.missing?.length, Math.round(m.process?.vram / 2 ** 24 || 0), m.process?.cpu > 5]),
     [...state.open].filter((k) => k.startsWith("m:")), state.logs, !!state.files, state.access.act];
   once("models", sig, () => {
     if (!models.length) {
@@ -291,7 +291,8 @@ function drawModels() {
             ["Process", p && esc(`pid ${p.pid}, port ${p.port ?? "?"}`)],
           ])}
           <h3>Files</h3>
-          <ul class="paths">${m.files.map((f) => `<li><code>${esc(home(f))}</code> <span class="muted">${fileSize(f) ? esc(bytes(fileSize(f))) : ""}</span></li>`).join("") || "<li>?</li>"}</ul>
+          ${m.missing?.length ? `<p class="hint">A file of this model isn't on disk any more: fix or remove its entry in config/models.yaml (entries are never removed on their own).</p>` : ""}
+          <ul class="paths">${m.files.map((f) => `<li><code>${esc(home(f))}</code> <span class="muted">${m.missing?.includes(f) ? "not on disk" : fileSize(f) ? esc(bytes(fileSize(f))) : ""}</span></li>`).join("") || "<li>?</li>"}</ul>
           ${m.argv.length ? `<h3>Command</h3><code class="cmd">${esc(home(m.argv.join(" ")))}</code>` : ""}
           ${state.access.full ? `<h3>Log</h3>${state.logs[m.id] != null
             ? `<pre class="log">${esc(state.logs[m.id] || "(empty: the model hasn't run since llama-swap started)")}</pre>
@@ -302,7 +303,7 @@ function drawModels() {
       return `<div class="row" data-tint="${m.kind === "image" ? "sky" : "violet"}">
         <div class="row__head"><span class="dot" data-state="${dot}" title="${esc(STATE_TEXT[m.state] || m.state)}"></span>
           <button class="row__title" type="button" data-toggle="${esc(key)}" aria-expanded="${open}">
-            <b>${esc(m.name)}</b> ${tag(m.kind === "image" ? "image" : "text", m.kind === "image" ? "sky" : "violet")}${isUncensored(m) ? tag("uncensored", "rose") : ""}
+            <b>${esc(m.name)}</b> ${tag(m.kind === "image" ? "image" : "text", m.kind === "image" ? "sky" : "violet")}${isUncensored(m) ? tag("uncensored", "rose") : ""}${m.missing?.length ? tag("file missing", "amber") : ""}
             <small>${esc(m.id)}</small></button>
           <span class="row__side">${esc(waiting && m.state === "stopped" ? "Waiting for the GPU" : STATE_TEXT[m.state] || m.state)}${side ? `<br>${esc(side)}` : ""}</span>
           <span class="row__actions">${btn}</span></div>${body}</div>`;
