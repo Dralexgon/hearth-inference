@@ -65,7 +65,7 @@ button, input, select { font: inherit; color: inherit; }
 a { color: var(--accent); }
 code, pre, .mono { font-family: var(--mono); font-size: 0.82em; }
 
-main { max-width: 1080px; margin: 0 auto; padding: 40px 16px 64px; }
+main { max-width: 1640px; margin: 0 auto; padding: 40px clamp(16px, 3vw, 40px) 64px; } /* same width as the portal */
 
 .visually-hidden {
   position: absolute; width: 1px; height: 1px; overflow: hidden;
