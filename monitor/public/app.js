@@ -1,12 +1,21 @@
 // Models monitor: draws /api/live (GPU, llama-swap, processes) every 2 s and /api/files (model files).
-// A section is redrawn only when its data changed, so open rows, logs and focus stay put.
+// The page: the GPU bay on top (what holds it, the VRAM gauge, the queue, the vitals), then three
+// views in tabs (Models, Files, Processes) with the requests beside them, and a drawer for the
+// details of a model, a file or a request. A part is redrawn only when its data changed, so the
+// drawer, logs and focus stay put.
 
 const $ = (id) => document.getElementById(id);
 const state = {
   live: null, files: null, access: { full: false, act: false },
-  paused: false, modelKind: "all", modelCensor: "all", fileKind: "all", search: "",
-  open: new Set(), logs: {}, drawn: {}, req: null, reqs: {},
+  paused: false, tab: "models", modelKind: "all", modelCensor: "all", fileKind: "all", search: "",
+  drawer: null, // { type: "model" | "file" | "request", id }
+  logs: {}, drawn: {}, reqs: {},
+  hist: { busy: [], temp: [], power: [], ram: [], gtt: [] }, // the last 5 minutes, for the sparklines
 };
+
+// Above ~15.4 GB of VRAM used, Hyprland crashes (text models keep 4 GiB free with --fit-target)
+const DANGER = 15.4e9;
+const HIST = 150; // samples, one every 2 s
 
 // ---------- Formatting ----------
 
@@ -40,6 +49,7 @@ function facts(pairs) {
   const items = pairs.filter(([, v]) => v != null && v !== "" && v !== false);
   return `<dl class="facts">${items.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join("")}</dl>`;
 }
+const kindTone = (kind) => (kind === "image" ? "sky" : "violet");
 
 // What a request is, from its path
 function action(path) {
@@ -150,12 +160,15 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+// ---------- Refresh ----------
+
 async function refresh() {
   try {
     const data = await api("api/live");
     state.live = data;
     state.access = data.access;
     $("alert").hidden = true;
+    sample();
     draw();
   } catch (e) {
     $("alert").textContent = `The monitor's server is not answering (${e.message}). Start it again from the portal.`;
@@ -168,11 +181,28 @@ async function loadFiles(refreshScan = false) {
     const data = await api(`api/files${refreshScan ? "?refresh=1" : ""}`);
     state.files = data;
     state.access = data.access;
-    drawFiles(true);
+    state.drawn.files = state.drawn.models = state.drawn.drawer = null;
+    if (state.live) draw();
   } catch (e) { toast(e.message, true); }
 }
 
-// Draws a section only when what it shows changed
+// One point per refresh for the sparklines
+function sample() {
+  const l = state.live;
+  const g = l.gpus[0];
+  const push = (k, v) => {
+    const h = state.hist[k];
+    h.push(v ?? null);
+    if (h.length > HIST) h.shift();
+  };
+  push("busy", g?.busy);
+  push("temp", g && gpuTemp(g));
+  push("power", g?.power);
+  push("gtt", g?.gtt_used);
+  push("ram", l.ram.total ? l.ram.total - l.ram.available : null);
+}
+
+// Draws a part only when what it shows changed
 function once(key, value, fn) {
   const sig = JSON.stringify(value);
   if (state.drawn[key] === sig) return;
@@ -194,17 +224,48 @@ function draw() {
     $("alert").textContent = `Can't read llama-swap's events on ${swap.url} (${swap.error || "no answer"}).`;
     $("alert").hidden = false;
   }
-  drawBay();
+  drawTabs();
+  drawNow();
+  drawMeter();
+  drawQueue();
+  drawVitals();
   drawModels();
-  once("requests", [swap.activity, state.req, !!state.reqs[state.req], state.access.full], drawRequests);
+  once("requests", [swap.activity.map((a) => a.key), state.access.full, state.drawer, new Date().toDateString()], drawRequests);
   once("outside", [l.outside.map((p) => [p.pid, Math.round(p.vram / 2 ** 24), p.props]), l.units], drawOutside);
   once("gpu", l.gpu_procs.map((p) => [p.pid, Math.round(p.vram / 2 ** 22), p.role]), drawGpuProcs);
   once("downloads", l.downloads, drawDownloads);
   if (state.files) drawFiles();
+  drawDrawer();
   $("info").textContent = `Updated ${new Date(l.time * 1000).toLocaleTimeString()}`;
 }
 
+// ---------- Tabs ----------
+
+const TABS = ["models", "files", "processes"];
+
+function drawTabs() {
+  const l = state.live;
+  const loaded = l.swap.models.filter((m) => m.state !== "stopped").length;
+  $("models-count").textContent = loaded ? `${loaded} of ${l.swap.models.length} loaded` : l.swap.models.length;
+  const active = (l.downloads || []).filter((d) => ["waiting", "downloading"].includes(d.state)).length;
+  $("files-count").textContent = [state.files?.files.length, active && `${active} downloading`].filter(Boolean).join(", ");
+  $("processes-count").textContent = l.gpu_procs.length;
+}
+
+function showTab(tab) {
+  if (!TABS.includes(tab)) tab = "models";
+  state.tab = tab;
+  for (const t of TABS) {
+    const b = $(`tab-${t}`);
+    b.setAttribute("aria-selected", String(t === tab));
+    b.tabIndex = t === tab ? 0 : -1;
+    $(`view-${t}`).hidden = t !== tab;
+  }
+}
+
 // ---------- The GPU bay ----------
+
+const gpuTemp = (g) => g.temps && (g.temps.junction ?? g.temps.edge ?? Object.values(g.temps)[0]);
 
 function holders() {
   const l = state.live;
@@ -231,77 +292,128 @@ function holders() {
   return segs;
 }
 
-function drawBay() {
+// The headline: what holds the GPU right now
+function drawNow() {
   const l = state.live;
-  const g = l.gpus[0];
   const swap = l.swap;
   const loaded = swap.models.filter((m) => m.state !== "stopped");
-  const sig = {
-    g: g && [Math.round(g.vram_used / 2 ** 24), g.busy, Math.round(g.power || 0), Math.round(Object.values(g.temps || {})[0] || 0)],
-    loaded: loaded.map((m) => [m.id, m.state, m.in_use, Math.round(m.process?.vram / 2 ** 24 || 0), m.unload_at && Math.round((m.unload_at - l.time) / 30)]),
-    q: swap.inflight.map((r) => [r.id, r.phase, Math.round(r.elapsed || 0)]),
-    o: l.outside.map((p) => [p.pid, Math.round(p.vram / 2 ** 24)]),
-    ram: Math.round((l.ram.total - l.ram.available) / 2 ** 26), act: state.access.act,
-  };
-  once("bay", sig, () => {
-    if (!g) { $("bay").innerHTML = `<p class="now__empty">No AMD GPU found in /sys/class/drm.</p>`; return; }
-    const total = g.vram_total;
-    const segs = holders();
-    const bar = segs.map((s) => {
-      const pct = (s.vram / total) * 100;
-      const label = pct > 9 ? `<b>${esc(s.name)}</b><small>${gib(s.vram)} GiB</small>` : "";
-      return `<div class="seg${s.loading ? " loading" : ""}" data-role="${s.role}" style="flex:0 0 ${pct.toFixed(2)}%" title="${esc(`${s.name}: ${bytes(s.vram)}${s.title ? `\n${s.title}` : ""}`)}">${label}</div>`;
-    }).join("");
-    const roles = [...new Set(segs.map((s) => s.role))];
-    const names = { text: "Text model", image: "Image model", outside: "Outside llama-swap", desktop: "Desktop and apps", driver: "Driver, other users" };
-    const legend = roles.map((r) => `<span data-role="${r}"><i></i>${names[r]}</span>`).join("") + `<span>Free: ${gib(total - g.vram_used)} GiB</span>`;
-
-    let now;
-    if (!loaded.length) {
-      now = `<div class="now"><div><div class="now__name">Nothing loaded</div><div class="now__line">The next request loads its model.</div></div></div>`;
-    } else {
-      now = loaded.map((m) => {
-        const users = swap.inflight.filter((r) => r.model === m.id).map((r) => r.client);
-        let line;
-        if (m.state === "starting") line = "Loading…";
-        else if (m.state === "stopping") line = "Unloading…";
-        else if (users.length) line = `In use by ${[...new Set(users)].join(", ")}`;
-        else if (m.unload_at) line = `Idle, unloads in ${duration(m.unload_at - l.time)}`;
-        else line = m.state;
-        const since = m.ready_since ? `Loaded ${ago(m.ready_since)}. ` : "";
-        const btn = state.access.act ? `<button class="btn btn-danger btn-small" data-unload="${esc(m.id)}">Unload</button>` : "";
-        return `<div class="now"><div><div class="now__name">${esc(m.name)}<small>${m.kind === "image" ? "image model" : "text model"}</small></div>
-          <div class="now__line">${esc(since)}${esc(line)}</div></div>${btn}</div>`;
-      }).join("");
+  const outside = l.outside.filter((p) => p.vram > 256 * 2 ** 20);
+  const g = l.gpus[0];
+  const sig = [loaded.map((m) => [m.id, m.state, m.in_use, m.ready_since && Math.round((l.time - m.ready_since) / 30),
+    m.unload_at && Math.round((m.unload_at - l.time) / 30), swap.inflight.filter((r) => r.model === m.id).map((r) => r.client)]),
+    outside.map((p) => p.pid), !!g, state.access.act];
+  once("now", sig, () => {
+    const bay = $("bay");
+    bay.dataset.holder = loaded.length ? (loaded[0].kind === "image" ? "image" : "text") : outside.length ? "outside" : "";
+    if (!g) { $("now").innerHTML = `<p class="muted">No AMD GPU found in /sys/class/drm.</p>`; return; }
+    if (!loaded.length && !outside.length) {
+      $("now").innerHTML = `<div><div class="now__state"><span class="dot" data-state="idle"></span>Idle</div>
+        <p class="now__name now__name--idle">Nothing loaded</p>
+        <div class="now__line">The next request loads its model.</div></div>`;
+      return;
     }
-
-    const queue = swap.inflight.length ? `<ul class="queue">${swap.inflight.map((r) => {
-      const phase = { answering: "answering", running: "working", waiting: "waiting for the GPU" }[r.phase] || r.phase;
-      const model = swap.models.find((m) => m.id === r.model)?.name || r.model;
-      const cancel = state.access.act ? `<button class="btn btn-ghost btn-small" data-cancel="${esc(r.id)}" title="Cut this request">Cancel</button>` : "<span></span>";
-      return `<li><span class="who">${esc(r.client)}</span><span class="what">${esc(action(r.path))} with ${esc(model)}, ${esc(phase)}</span><span class="time">${duration(r.elapsed)}</span>${cancel}</li>`;
-    }).join("")}</ul>` : "";
-
-    const temp = g.temps && (g.temps.junction ?? g.temps.edge ?? Object.values(g.temps)[0]);
-    const vitals = [
-      g.busy != null && `GPU <b>${g.busy} %</b>`,
-      temp != null && `<b>${Math.round(temp)} °C</b>`,
-      g.power != null && `<b>${Math.round(g.power)} W</b>${g.power_cap ? ` of ${Math.round(g.power_cap)}` : ""}`,
-      g.gtt_used != null && `Shared memory <b>${gib(g.gtt_used)}</b> GiB`,
-      l.ram.total && `RAM <b>${gib(l.ram.total - l.ram.available)}</b> of ${gib(l.ram.total)} GiB`,
-    ].filter(Boolean).map((v) => `<span>${v}</span>`).join("");
-
-    $("bay").innerHTML = `
-      <div class="bay__top"><span class="bay__gpu">${esc(g.name || g.card)}</span>
-        <span class="bay__total"><b>${gib(g.vram_used)}</b> of ${gib(total)} GiB used</span></div>
-      <div class="bar" role="img" aria-label="${esc(segs.map((s) => `${s.name} ${gib(s.vram)} GiB`).join(", "))}">${bar}</div>
-      <div class="legend">${legend}</div>
-      ${now}${queue}
-      <div class="vitals">${vitals}</div>`;
+    const parts = loaded.map((m) => {
+      const users = [...new Set(swap.inflight.filter((r) => r.model === m.id).map((r) => r.client))];
+      let st, dot, line;
+      if (m.state === "starting") { st = "Loading"; dot = "starting"; line = "Reading the weights into the VRAM…"; }
+      else if (m.state === "stopping") { st = "Unloading"; dot = "stopping"; line = "Freeing the VRAM…"; }
+      else if (users.length) { st = `Answering ${users.join(", ")}`; dot = "busy"; line = m.ready_since ? `Loaded ${ago(m.ready_since)}.` : ""; }
+      else {
+        st = "Idle"; dot = "ready";
+        line = [m.ready_since && `Loaded ${ago(m.ready_since)}.`, m.unload_at && `Unloads in <b>${esc(duration(m.unload_at - l.time))}</b> unless a request comes.`].filter(Boolean).join(" ");
+      }
+      const btn = state.access.act ? `<button class="btn btn-danger btn-small" data-unload="${esc(m.id)}">Unload</button>` : "";
+      return `<div class="now__more bay__now"><div>
+          <div class="now__state"><span class="dot" data-state="${dot}"></span>${esc(m.kind === "image" ? "Image model" : "Text model")}, ${esc(st[0].toLowerCase() + st.slice(1))}</div>
+          <button class="row__title" type="button" data-open="model" data-id="${esc(m.id)}"><span class="now__name">${esc(m.name)}</span></button>
+          <div class="now__line">${line}</div></div>${btn}</div>`;
+    });
+    for (const p of outside) {
+      parts.push(`<div class="now__more"><div class="now__state"><span class="dot" data-state="ready"></span>Outside llama-swap</div>
+        <p class="now__name">${esc(p.unit ? p.unit.replace(/\.service$/, "") : p.name)}</p>
+        <div class="now__line">${esc(p.files.map((f) => f.split("/").pop()).join(", ") || p.name)}: llama-swap's text models fall back to the CPU while it holds the VRAM.</div></div>`);
+    }
+    $("now").innerHTML = `<div style="flex:1;min-width:0">${parts.join("")}</div>`;
   });
 }
 
-// ---------- llama-swap's models ----------
+// The VRAM gauge
+function drawMeter() {
+  const l = state.live;
+  const g = l.gpus[0];
+  if (!g) { $("meter").innerHTML = ""; return; }
+  const segs = holders();
+  const sig = [segs.map((s) => [s.role, s.name, Math.round(s.vram / 2 ** 24), s.loading]), Math.round(g.vram_used / 2 ** 24)];
+  once("meter", sig, () => {
+    const total = g.vram_total;
+    const pct = (n) => Math.min(100, (n / total) * 100);
+    const bar = segs.map((s) => {
+      const p = pct(s.vram);
+      const label = p > 9 ? `<b>${esc(s.name)}</b><small>${gib(s.vram)} GiB</small>` : "";
+      return `<div class="seg${s.loading ? " loading" : ""}" data-role="${s.role}" style="flex:0 0 ${p.toFixed(2)}%" title="${esc(`${s.name}: ${bytes(s.vram)}${s.title ? `\n${s.title}` : ""}`)}">${label}</div>`;
+    }).join("");
+    const danger = pct(DANGER);
+    const ticks = [];
+    for (let i = 0; i * 4 * 2 ** 30 < total - 2 ** 30; i++) ticks.push(`<span style="left:${pct(i * 4 * 2 ** 30).toFixed(2)}%">${i * 4}</span>`);
+    ticks.push(`<span class="end" style="left:100%">${gib(total)} GiB</span>`);
+    const roles = [...new Set(segs.map((s) => s.role))];
+    const names = { text: "Text model", image: "Image model", outside: "Outside llama-swap", desktop: "Desktop and apps", driver: "Driver, other users" };
+    const legend = roles.map((r) => `<span data-role="${r}"><i></i>${names[r]}</span>`).join("")
+      + `<span data-role="danger"><i></i>Hyprland crashes past ${gib(DANGER)} GiB</span>`;
+    $("meter").innerHTML = `<div class="meter">
+      <div class="meter__head"><span>${esc(g.name || g.card)}</span><span><b>${gib(g.vram_used)}</b> of ${gib(total)} GiB used, <b>${gib(total - g.vram_used)}</b> free</span></div>
+      <div class="meter__track">
+        <div class="bar" role="img" aria-label="${esc(segs.map((s) => `${s.name} ${gib(s.vram)} GiB`).join(", "))}">${bar}</div>
+        <div class="danger-zone" style="left:${danger.toFixed(2)}%"></div>
+        <div class="danger-line" style="left:${danger.toFixed(2)}%" title="Above ${gib(DANGER)} GiB used, Hyprland crashes"></div>
+      </div>
+      <div class="scale" aria-hidden="true">${ticks.join("")}</div>
+      <div class="legend">${legend}</div></div>`;
+  });
+}
+
+// Requests running or waiting for the GPU
+function drawQueue() {
+  const swap = state.live.swap;
+  once("queue", [swap.inflight.map((r) => [r.id, r.phase, Math.round(r.elapsed || 0), r.model]), state.access.act], () => {
+    $("queue").innerHTML = swap.inflight.length ? `<ul class="queue">${swap.inflight.map((r) => {
+      const phase = { answering: "answering", running: "working", waiting: "waiting for the GPU" }[r.phase] || r.phase;
+      const model = swap.models.find((m) => m.id === r.model)?.name || r.model;
+      const cancel = state.access.act ? `<button class="btn btn-ghost btn-small" data-cancel="${esc(r.id)}" title="Cut this request">Cancel</button>` : "<span></span>";
+      return `<li><span class="dot" data-state="${r.phase === "waiting" ? "starting" : "busy"}"></span><span class="who">${esc(r.client)}</span>
+        <span class="what">${esc(action(r.path))} with ${esc(model)}, ${esc(phase)}</span><span class="time">${duration(r.elapsed)}</span>${cancel}</li>`;
+    }).join("")}</ul>` : "";
+  });
+}
+
+function spark(values, lo, hi) {
+  const pts = values.map((v, i) => [i, v]).filter(([, v]) => v != null);
+  if (pts.length < 2) return `<svg class="spark" aria-hidden="true"></svg>`;
+  // Stretched over the whole width until there are 5 minutes of samples
+  const x = (i) => ((i / (values.length - 1)) * (HIST - 1)).toFixed(1);
+  const y = (v) => (26 - ((Math.min(hi, Math.max(lo, v)) - lo) / (hi - lo || 1)) * 24 - 1).toFixed(1);
+  const line = pts.map(([i, v]) => `${x(i)},${y(v)}`).join(" ");
+  return `<svg class="spark" viewBox="0 0 ${HIST - 1} 26" preserveAspectRatio="none" aria-hidden="true">
+    <polygon points="${x(pts[0][0])},26 ${line} ${x(pts.at(-1)[0])},26"/><polyline points="${line}"/></svg>`;
+}
+
+function drawVitals() {
+  const l = state.live;
+  const g = l.gpus[0];
+  const h = state.hist;
+  const temp = g && gpuTemp(g);
+  const items = [
+    g?.busy != null && { label: "GPU busy", tone: "violet", value: `${g.busy}<small>%</small>`, spark: spark(h.busy, 0, 100) },
+    temp != null && { label: g.temps.junction != null ? "Hotspot" : "Temperature", tone: temp >= 90 ? "rose" : "amber", value: `${Math.round(temp)}<small>°C</small>`, spark: spark(h.temp, 30, 100) },
+    g?.power != null && { label: "Power", tone: "amber", value: `${Math.round(g.power)}<small>W${g.power_cap ? ` of ${Math.round(g.power_cap)}` : ""}</small>`, spark: spark(h.power, 0, g.power_cap || 300) },
+    g?.gtt_used != null && { label: "Shared memory", tone: "sky", value: `${gib(g.gtt_used)}<small>GiB</small>`, spark: spark(h.gtt, 0, g.gtt_total || 2 ** 34) },
+    l.ram.total && { label: "RAM", tone: "teal", value: `${gib(l.ram.total - l.ram.available)}<small>of ${gib(l.ram.total)} GiB</small>`, spark: spark(h.ram, 0, l.ram.total) },
+  ].filter(Boolean);
+  $("vitals").innerHTML = items.map((v) => `<div class="vital" data-tone="${v.tone}">
+    <span class="vital__label">${v.label}</span><span class="vital__value">${v.value}</span>${v.spark}</div>`).join("");
+}
+
+// ---------- Models (llama-swap's) ----------
 
 const STATE_TEXT = { ready: "Loaded", starting: "Loading", stopping: "Unloading", stopped: "Not loaded", shutdown: "Shut down" };
 
@@ -312,6 +424,24 @@ const isUncensored = (m) => [m.name, m.id, ...(m.files || [])].some((v) => v && 
 function fileSize(path) {
   const f = state.files?.files.find((f) => f.path === path || f.links.includes(path));
   return f?.size;
+}
+
+// A model's size on the VRAM scale, with the danger line: does it fit?
+function fit(m) {
+  const total = state.live.gpus[0]?.vram_total;
+  const disk = m.files.reduce((s, f) => s + (fileSize(f) || 0), 0);
+  const n = m.process?.vram || disk;
+  if (!total || !n) return `<span></span>`;
+  const over = n > DANGER;
+  return `<div class="fit" title="${esc(over ? "Bigger than the VRAM that's safe to use: part of it runs on the CPU" : "Fits in the VRAM")}">
+    <div class="fit__label"><span><b>${gib(n)} GiB</b> ${m.process ? "in VRAM" : "on disk"}</span>${m.last_use ? `<span>used ${esc(ago(m.last_use))}</span>` : ""}</div>
+    <div class="fit__track"${over ? " data-over" : ""}><div class="fit__fill" style="width:${Math.min(100, (n / total) * 100).toFixed(1)}%"></div>
+      <div class="fit__line" style="left:${((DANGER / total) * 100).toFixed(1)}%"></div></div></div>`;
+}
+
+function modelDot(m) {
+  const waiting = m.in_use && m.state !== "ready"; // a request for a model not loaded yet waits for the GPU
+  return waiting ? "starting" : m.in_use ? "busy" : m.state;
 }
 
 function drawModels() {
@@ -325,120 +455,133 @@ function drawModels() {
   const order = { ready: 0, starting: 0, stopping: 1, stopped: 2 };
   const models = l.swap.models.filter((m) => (state.modelKind === "all" || m.kind === state.modelKind)
       && (state.modelCensor === "all" || isUncensored(m) === (state.modelCensor === "uncensored")))
-    .sort((a, b) => (order[a.state] ?? 3) - (order[b.state] ?? 3) || a.kind.localeCompare(b.kind)
-      || isUncensored(b) - isUncensored(a) || a.name.localeCompare(b.name));
-  $("models-count").textContent = `${l.swap.models.filter((m) => m.state !== "stopped").length} loaded of ${l.swap.models.length}`;
-  const sig = [models.map((m) => [m.id, m.state, m.in_use, m.missing?.length, Math.round(m.process?.vram / 2 ** 24 || 0), m.process?.cpu > 5]),
-    [...state.open].filter((k) => k.startsWith("m:")), state.logs, !!state.files, state.access.act];
+    .sort((a, b) => (order[a.state] ?? 3) - (order[b.state] ?? 3) || a.name.localeCompare(b.name));
+  const sig = [models.map((m) => [m.id, m.state, m.in_use, m.missing?.length, Math.round(m.process?.vram / 2 ** 24 || 0), m.last_use && ago(m.last_use)]),
+    !!state.files, state.access.act];
   once("models", sig, () => {
     if (!models.length) {
-      $("models").innerHTML = `<p class="empty">${l.swap.running ? "No model of this kind in llama-swap's config (config/models.yaml in ~/dev/ai/hearth-inference)." : "llama-swap is not running."}</p>`;
+      $("models").innerHTML = `<div class="rows"><p class="empty">${l.swap.running ? "No model of this kind in llama-swap's list (config/models.yaml in ~/dev/ai/hearth-inference)." : "llama-swap is not running."}</p></div>`;
       return;
     }
-    $("models").innerHTML = models.map((m) => {
-      const key = `m:${m.id}`;
-      const open = state.open.has(key);
-      const disk = m.files.reduce((s, f) => s + (fileSize(f) || 0), 0);
-      // A request for a model that isn't loaded yet waits for the GPU: amber, not the busy green
-      const waiting = m.in_use && m.state !== "ready";
-      const dot = waiting ? "starting" : m.in_use ? "busy" : m.state;
-      const side = m.process ? `${gib(m.process.vram)} GiB in VRAM` : disk ? `${gib(disk)} GiB on disk` : "";
-      const btn = !state.access.act ? "" : m.state === "stopped"
-        ? `<button class="btn btn-small" data-load="${esc(m.id)}">Load</button>`
-        : `<button class="btn btn-small" data-unload="${esc(m.id)}">Unload</button>`;
-      let body = "";
-      if (open) {
-        const p = m.process;
-        body = `<div class="row__body">
-          ${facts([
-            ["State", esc(m.in_use ? "Answering a request" : STATE_TEXT[m.state] || m.state)],
-            ["Loaded", m.ready_since && esc(ago(m.ready_since))],
-            ["Last request", m.last_use && esc(ago(m.last_use))],
-            ["Unloads after", m.ttl ? esc(`${duration(m.ttl)} idle`) : "never"],
-            ["VRAM", p && esc(bytes(p.vram))],
-            ["RAM", p && esc(bytes(p.rss))],
-            ["CPU", p?.cpu != null && esc(`${p.cpu} %`)],
-            ["Process", p && esc(`pid ${p.pid}, port ${p.port ?? "?"}`)],
-          ])}
-          <h3>Files</h3>
-          ${m.missing?.length ? `<p class="hint">A file of this model isn't on disk any more: fix or remove its entry in config/models.yaml (entries are never removed on their own).</p>` : ""}
-          <ul class="paths">${m.files.map((f) => `<li><code>${esc(home(f))}</code> <span class="muted">${m.missing?.includes(f) ? "not on disk" : fileSize(f) ? esc(bytes(fileSize(f))) : ""}</span></li>`).join("") || "<li>?</li>"}</ul>
-          ${m.argv.length ? `<h3>Command</h3><code class="cmd">${esc(home(m.argv.join(" ")))}</code>` : ""}
-          ${state.access.full ? `<h3>Log</h3>${state.logs[m.id] != null
-            ? `<pre class="log">${esc(state.logs[m.id] || "(empty: the model hasn't run since llama-swap started)")}</pre>
-               <button class="btn btn-small" data-log="${esc(m.id)}" style="margin-top:6px">Read again</button>`
-            : `<button class="btn btn-small" data-log="${esc(m.id)}">Show the log</button>`}` : ""}
-        </div>`;
-      }
-      return `<div class="row" data-tint="${m.kind === "image" ? "sky" : "violet"}">
-        <div class="row__head"><span class="dot" data-state="${esc(dot)}" title="${esc(STATE_TEXT[m.state] || m.state)}"></span>
-          <button class="row__title" type="button" data-toggle="${esc(key)}" aria-expanded="${open}">
-            <b>${esc(m.name)}</b> ${tag(m.kind === "image" ? "image" : "text", m.kind === "image" ? "sky" : "violet")}${isUncensored(m) ? tag("uncensored", "rose") : ""}${m.missing?.length ? tag("file missing", "amber") : ""}
+    const groups = [["text", "Text models"], ["image", "Image models"]]
+      .map(([k, title]) => [k, title, models.filter((m) => (m.kind === "image" ? "image" : "text") === k)])
+      .filter(([, , ms]) => ms.length);
+    $("models").innerHTML = groups.map(([k, title, ms]) => `<div class="group" data-kind="${k}">
+      <div class="group__head"><i></i>${title} <span class="count">${ms.length}</span></div>
+      <div class="rows">${ms.map((m) => {
+        const live = m.state !== "stopped";
+        const side = !state.access.act
+          ? `<span class="row__side">${esc(m.in_use && m.state === "stopped" ? "Waiting" : STATE_TEXT[m.state] || m.state)}</span>`
+          : `<span class="row__actions">${live
+            ? `<button class="btn btn-small" data-unload="${esc(m.id)}">Unload</button>`
+            : `<button class="btn btn-small" data-load="${esc(m.id)}">Load</button>`}</span>`;
+        return `<div class="row row--model${live ? " row--live" : ""}">
+          <span class="dot" data-state="${esc(modelDot(m))}" title="${esc(STATE_TEXT[m.state] || m.state)}"></span>
+          <button class="row__title" type="button" data-open="model" data-id="${esc(m.id)}">
+            <b>${esc(m.name)}</b> ${isUncensored(m) ? tag("uncensored", "rose") : ""}${m.missing?.length ? tag("file missing", "amber") : ""}
             <small>${esc(m.id)}</small></button>
-          <span class="row__side">${esc(waiting && m.state === "stopped" ? "Waiting for the GPU" : STATE_TEXT[m.state] || m.state)}${side ? `<br>${esc(side)}` : ""}</span>
-          <span class="row__actions">${btn}</span></div>${body}</div>`;
-    }).join("");
-    for (const pre of $("models").querySelectorAll("pre.log")) pre.scrollTop = pre.scrollHeight;
+          ${fit(m)}${side}</div>`;
+      }).join("")}</div></div>`).join("");
   });
 }
 
-// ---------- Last requests ----------
+function modelDrawer(m) {
+  const p = m.process;
+  const btn = !state.access.act ? "" : m.state === "stopped"
+    ? `<button class="btn btn-primary" data-load="${esc(m.id)}">Load</button>`
+    : `<button class="btn btn-danger" data-unload="${esc(m.id)}">Unload</button>`;
+  return {
+    title: m.name,
+    sub: `${tag(m.kind === "image" ? "image model" : "text model", kindTone(m.kind))}${tag(m.in_use ? "answering" : STATE_TEXT[m.state] || m.state, m.state === "stopped" ? "" : "emerald")}${isUncensored(m) ? tag("uncensored", "rose") : ""}<code>${esc(m.id)}</code>`,
+    body: `${btn ? `<div class="drawer__actions">${btn}</div>` : ""}
+      ${facts([
+        ["Loaded", m.ready_since && esc(ago(m.ready_since))],
+        ["Last request", m.last_use && esc(ago(m.last_use))],
+        ["Unloads after", m.ttl ? esc(`${duration(m.ttl)} idle`) : "never"],
+        ["VRAM", p && esc(bytes(p.vram))],
+        ["RAM", p && esc(bytes(p.rss))],
+        ["CPU", p?.cpu != null && esc(`${p.cpu} %`)],
+        ["Process", p && esc(`pid ${p.pid}, port ${p.port ?? "?"}`)],
+      ])}
+      <h3>Files</h3>
+      ${m.missing?.length ? `<p class="hint">A file of this model isn't on disk any more: fix or remove its entry in config/models.yaml (entries are never removed on their own).</p>` : ""}
+      <ul class="paths">${m.files.map((f) => `<li><code>${esc(home(f))}</code> <span class="muted small">${m.missing?.includes(f) ? "not on disk" : fileSize(f) ? esc(bytes(fileSize(f))) : ""}</span></li>`).join("") || "<li>?</li>"}</ul>
+      ${m.argv.length ? `<h3>Command</h3><code class="cmd">${esc(home(m.argv.join(" ")))}</code>` : ""}
+      ${state.access.full ? `<h3>Log</h3>${state.logs[m.id] != null
+        ? `<pre class="log">${esc(state.logs[m.id] || "(empty: the model hasn't run since llama-swap started)")}</pre>
+           <button class="btn btn-small" data-log="${esc(m.id)}" style="margin-top:8px">Read again</button>`
+        : `<button class="btn btn-small" data-log="${esc(m.id)}">Show the log</button>`}` : ""}`,
+  };
+}
+
+// ---------- Requests ----------
 
 function when(t) {
   if (!t) return "?";
+  return new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+function dayOf(t) {
   const d = new Date(t * 1000);
-  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  return d.toDateString() === new Date().toDateString() ? time
-    : `${d.toLocaleDateString([], { day: "numeric", month: "short" })} ${time}`;
+  const today = new Date();
+  const yesterday = new Date(Date.now() - 864e5);
+  if (d.toDateString() === today.toDateString()) return "Today";
+  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return d.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" });
 }
-
-function requestDetail(a) {
-  const r = state.reqs[a.key];
-  if (!r) return `<p class="empty">Loading…</p>`;
-  if (r.error) return `<p class="empty">${esc(r.error)}</p>`;
-  const t = (k) => (r[k] > 0 ? r[k] : null);
-  const headers = (h) => h ? `<table class="meta">${Object.entries(h).map(([k, v]) =>
-    `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("")}</table>` : "";
-  const body = (title, text) => text == null ? "" : `<h3>${title}</h3><pre class="log">${esc(text)}</pre>`;
-  return `${facts([
-    ["When", esc(new Date(r.time * 1000).toLocaleString())], ["App", esc(r.who)], ["User-Agent", esc(r.user_agent)],
-    ["From", esc(r.src)], ["Path", esc(r.path)], ["Status", esc(r.status)],
-    ["Took", esc(duration((r.duration_ms || 0) / 1000))], ["Tokens in", esc(t("input_tokens"))],
-    ["Cached", esc(t("cache_tokens"))], ["Tokens out", esc(t("output_tokens"))],
-    ["Prompt speed", t("prompt_per_second") && esc(`${r.prompt_per_second.toFixed(0)} tok/s`)],
-    ["Speed", t("tokens_per_second") && esc(`${r.tokens_per_second.toFixed(1)} tok/s`)],
-    ["Drafted", t("draft_tokens") && esc(`${r.draft_acc_tokens} / ${r.draft_tokens} accepted`)],
-    ["llama-swap id", esc(r.swap_id)],
-  ])}
-  ${r.has_capture ? `<h3>Request headers</h3>${headers(r.req_headers)}${body("Request", r.req_body)}
-    <h3>Response headers</h3>${headers(r.resp_headers)}${body("Response", r.resp_body)}`
-    : `<p class="hint">llama-swap kept no capture of this one (too big for its capture buffer), only its numbers.</p>`}`;
-}
+const modelName = (id) => state.live.swap.models.find((m) => m.id === id)?.name || id;
 
 function drawRequests() {
   const rows = state.live.swap.activity;
   const saved = state.live.swap.history;
   $("requests-count").textContent = saved ? `${saved} saved` : "";
-  if (!rows.length) { $("requests").innerHTML = `<p class="empty">No request yet.</p>`; return; }
-  const name = (id) => state.live.swap.models.find((m) => m.id === id)?.name || id;
-  $("requests").innerHTML = `<table class="list"><thead><tr><th>When</th><th>Who</th><th>Model</th><th>What</th>
-    <th class="num">Took</th><th class="num">Tokens out</th><th class="num">Speed</th></tr></thead><tbody>
-    ${rows.map((a) => {
-      const ok = a.status >= 200 && a.status < 300;
-      const t = a.tokens || {};
-      const open = state.req === a.key;
-      const first = state.access.full
-        ? `<button class="req-btn" type="button" data-req="${a.key}" aria-expanded="${open}">${esc(when(a.time))}</button>`
-        : esc(when(a.time));
-      return `<tr${open ? ' class="open"' : ""}><td>${first}</td>
-        <td>${esc(a.who || "?")}</td>
-        <td>${esc(name(a.model))}</td>
-        <td>${esc(action(a.path))}${ok ? "" : ` ${tag(a.status === 502 ? "cut" : `error ${a.status}`, "rose")}`}</td>
-        <td class="num">${esc(duration((a.duration || 0) / 1000))}</td>
-        <td class="num">${t.output_tokens > 0 ? esc(t.output_tokens) : ""}</td>
-        <td class="num">${t.tokens_per_second > 0 ? esc(`${t.tokens_per_second.toFixed(0)} tok/s`) : ""}</td></tr>
-        ${open ? `<tr class="req-detail"><td colspan="7">${requestDetail(a)}</td></tr>` : ""}`;
-    }).join("")}</tbody></table>`;
+  if (!rows.length) { $("requests").innerHTML = `<p class="empty">No request yet. Apps send theirs to llama-swap on port 8094.</p>`; return; }
+  let day = null;
+  const items = [];
+  for (const a of rows) {
+    const d = dayOf(a.time);
+    if (d !== day) { items.push(`<li class="feed__day">${esc(d)}</li>`); day = d; }
+    const ok = a.status >= 200 && a.status < 300;
+    const t = a.tokens || {};
+    const el = state.access.full ? "button" : "div";
+    const current = state.drawer?.type === "request" && state.drawer.id === a.key;
+    const detail = [esc(action(a.path)), esc(duration((a.duration || 0) / 1000)), t.tokens_per_second > 0 && `${t.tokens_per_second.toFixed(0)} tok/s`].filter(Boolean).join(", ");
+    items.push(`<li><${el} class="req"${el === "button" ? ` type="button" data-open="request" data-id="${a.key}" aria-current="${current}"` : ""}>
+      <span class="req__time">${esc(when(a.time))}</span>
+      <span class="req__who">${esc(a.who || "?")} <span>with ${esc(modelName(a.model))}</span></span>
+      <span class="req__num">${t.output_tokens > 0 ? `<b>${esc(t.output_tokens)}</b> tok` : ""}</span>
+      <span class="req__line">${ok ? "" : tag(a.status === 502 ? "cut" : `error ${a.status}`, "rose")}${detail}</span>
+    </${el}></li>`);
+  }
+  $("requests").innerHTML = `<ul class="feed">${items.join("")}</ul>`;
+}
+
+function requestDrawer(key) {
+  const a = state.live.swap.activity.find((x) => x.key === key);
+  const r = state.reqs[key];
+  const title = a ? `${a.who || "?"}, ${action(a.path)}` : "Request";
+  const sub = a ? `${tag(modelName(a.model), "violet")}${esc(new Date(a.time * 1000).toLocaleString())}` : "";
+  if (!r) return { title, sub, body: `<p class="empty">Loading…</p>` };
+  if (r.error) return { title, sub, body: `<p class="empty">${esc(r.error)}</p>` };
+  const t = (k) => (r[k] > 0 ? r[k] : null);
+  const headers = (h) => h ? `<table class="meta">${Object.entries(h).map(([k, v]) =>
+    `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("")}</table>` : "";
+  const body = (heading, text) => text == null ? "" : `<h3>${heading}</h3><pre class="log">${esc(text)}</pre>`;
+  return {
+    title, sub,
+    body: `${facts([
+      ["Status", esc(r.status)], ["Took", esc(duration((r.duration_ms || 0) / 1000))],
+      ["Tokens in", esc(t("input_tokens"))], ["Cached", esc(t("cache_tokens"))], ["Tokens out", esc(t("output_tokens"))],
+      ["Prompt speed", t("prompt_per_second") && esc(`${r.prompt_per_second.toFixed(0)} tok/s`)],
+      ["Speed", t("tokens_per_second") && esc(`${r.tokens_per_second.toFixed(1)} tok/s`)],
+      ["Drafted", t("draft_tokens") && esc(`${r.draft_acc_tokens} / ${r.draft_tokens} accepted`)],
+      ["App", esc(r.who)], ["From", esc(r.src)], ["Path", esc(r.path)], ["llama-swap id", esc(r.swap_id)],
+    ])}
+    ${r.user_agent ? `<h3>User-Agent</h3><code class="cmd">${esc(r.user_agent)}</code>` : ""}
+    ${r.has_capture ? `${body("Request", r.req_body)}${body("Response", r.resp_body)}
+      <details class="more"><summary>Request headers</summary>${headers(r.req_headers)}</details>
+      <details class="more"><summary>Response headers</summary>${headers(r.resp_headers)}</details>`
+      : `<p class="hint" style="margin-top:16px">llama-swap kept no capture of this one (too big for its capture buffer), only its numbers.</p>`}`,
+  };
 }
 
 // ---------- Files ----------
@@ -462,7 +605,16 @@ function usedBy(f) {
   return out;
 }
 
-function drawFiles(force = false) {
+function fileTags(f) {
+  const tags = [tag(KIND_LABEL[f.kind] || f.kind, f.kind === "lora" ? "amber" : "")];
+  if (f.family) tags.push(tag(f.family, "sky"));
+  if (f.quant) tags.push(tag(f.quant));
+  if (UNCENSORED.test(f.file)) tags.push(tag("uncensored", "rose"));
+  if (f.broken) tags.push(tag("unreadable", "rose"));
+  return tags.join("");
+}
+
+function drawFiles() {
   const data = state.files;
   const present = new Set(data.files.map((f) => f.kind));
   once("file-kinds", [state.fileKind, [...present]], () => {
@@ -475,37 +627,27 @@ function drawFiles(force = false) {
     && (!q || [f.name, f.file, f.family, f.quant, f.arch, KIND_LABEL[f.kind]].some((v) => v && String(v).toLowerCase().includes(q))))
     .sort((a, b) => (order[a.kind] ?? 99) - (order[b.kind] ?? 99) || a.name.localeCompare(b.name));
   const total = data.files.reduce((s, f) => s + f.size, 0);
-  $("files-count").textContent = `${data.files.length} files, ${gib(total)} GiB`;
-  const sig = [force && Date.now(), files.map((f) => f.path), q, [...state.open].filter((k) => k.startsWith("f:")),
-    data.files.map(usedBy).flat().map((u) => u.text + u.tone)];
+  const sig = [files.map((f) => f.path), q, data.files.map(usedBy).flat().map((u) => u.text + u.tone), total];
   once("files", sig, () => {
     if (!files.length) {
       $("files").innerHTML = `<p class="empty">${data.files.length ? "No file matches." : `No model file yet. Add one, or put .gguf files under ${esc(home(data.roots.llm[0]))}.`}</p>`;
       return;
     }
-    $("files").innerHTML = files.map((f) => {
-      const key = `f:${f.path}`;
-      const open = state.open.has(key);
-      const tags = [tag(KIND_LABEL[f.kind] || f.kind, f.kind === "lora" ? "amber" : "")];
-      if (f.family) tags.push(tag(f.family, "sky"));
-      if (f.quant) tags.push(tag(f.quant));
-      if (UNCENSORED.test(f.file)) tags.push(tag("uncensored", "rose"));
-      if (f.broken) tags.push(tag("unreadable", "rose"));
-      const used = usedBy(f).map((u) => tag(u.text, u.tone)).join("");
-      return `<div class="row">
-        <div class="row__head"><span></span>
-          <button class="row__title" type="button" data-toggle="${esc(key)}" aria-expanded="${open}">
-            <b>${esc(f.name)}</b> ${tags.join("")}<small>${esc(f.file)}</small></button>
-          <span class="row__side">${esc(bytes(f.size))}${f.params ? `<br>${esc(count(f.params))} params` : ""}</span>
-          <span class="row__actions">${used}</span></div>
-        ${open ? fileBody(f) : ""}</div>`;
-    }).join("");
+    $("files").innerHTML = files.map((f) => `<div class="row">
+        <span></span>
+        <button class="row__title" type="button" data-open="file" data-id="${esc(f.path)}">
+          <b>${esc(f.name)}</b> ${fileTags(f)}<small>${esc(f.file)}</small></button>
+        <span class="row__side">${esc(bytes(f.size))}${f.params ? `<br>${esc(count(f.params))} params` : ""}</span>
+        <span class="row__actions">${usedBy(f).map((u) => tag(u.text, u.tone)).join("")}</span></div>`).join("")
+      + `<p class="empty small">${data.files.length} files, ${gib(total)} GiB in all.</p>`;
   });
 }
 
-function fileBody(f) {
-  if (f.broken) return `<div class="row__body"><p>Can't read this file: ${esc(f.broken)}</p><code>${esc(home(f.path))}</code></div>`;
+function fileDrawer(f) {
+  const sub = fileTags(f);
+  if (f.broken) return { title: f.name, sub, body: `<p>Can't read this file: ${esc(f.broken)}</p><code>${esc(home(f.path))}</code>` };
   const pairs = [
+    ["Size", esc(bytes(f.size))],
     ["Format", esc(f.format)],
     ["Architecture", f.arch && f.arch !== "?" && esc(f.arch)],
     ["Size label", f.size_label && esc(f.size_label)],
@@ -525,31 +667,34 @@ function fileBody(f) {
   const types = Object.entries(f.tensor_types || {});
   const totalT = types.reduce((s, [, n]) => s + n, 0) || 1;
   const meta = Object.entries(f.meta || {});
+  const used = usedBy(f);
   const shown = (v) => typeof v === "object" ? (v.array_len != null ? `[${v.array_len} items]` : JSON.stringify(v.array ?? v).slice(0, 300)) : String(v).slice(0, 600);
-  return `<div class="row__body">
-    ${facts(pairs)}
-    ${types.length ? `<h3>Weights by type</h3><p style="margin:0">${types.map(([t, n]) => tag(`${t} ${Math.round((n / totalT) * 100)} %`)).join("")}</p>` : ""}
-    <h3>Where</h3><ul class="paths"><li><code>${esc(home(f.path))}</code></li>${f.links.map((p) => `<li><code>${esc(home(p))}</code> (link)</li>`).join("")}</ul>
-    ${f.repo ? `<p><a href="${esc(f.repo)}" rel="noreferrer noopener" target="_blank">Source repository</a></p>` : ""}
-    ${f.chat_template ? `<details class="more"><summary>Chat template</summary><pre class="log">${esc(f.chat_template)}</pre></details>` : ""}
-    ${meta.length ? `<details class="more"><summary>All metadata (${meta.length})</summary><table class="meta">${meta.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(shown(v))}</td></tr>`).join("")}</table></details>` : ""}
-  </div>`;
+  return {
+    title: f.name, sub,
+    body: `${facts(pairs)}
+      ${used.length ? `<h3>Used by</h3><p style="margin:0">${used.map((u) => tag(u.text, u.tone)).join("")}</p>` : ""}
+      ${types.length ? `<h3>Weights by type</h3><p style="margin:0">${types.map(([t, n]) => tag(`${t} ${Math.round((n / totalT) * 100)} %`)).join("")}</p>` : ""}
+      <h3>Where</h3><ul class="paths"><li><code>${esc(home(f.path))}</code></li>${f.links.map((p) => `<li><code>${esc(home(p))}</code> <span class="muted small">link</span></li>`).join("")}</ul>
+      ${f.repo ? `<p><a href="${esc(f.repo)}" rel="noreferrer noopener" target="_blank">Source repository</a></p>` : ""}
+      ${f.chat_template ? `<details class="more"><summary>Chat template</summary><pre class="log">${esc(f.chat_template)}</pre></details>` : ""}
+      ${meta.length ? `<details class="more"><summary>All metadata (${meta.length})</summary><table class="meta">${meta.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(shown(v))}</td></tr>`).join("")}</table></details>` : ""}`,
+  };
 }
 
 // ---------- Downloads ----------
 
 function drawDownloads() {
   const items = state.live.downloads || [];
-  $("downloads").innerHTML = items.length ? `<div class="rows" style="margin-bottom:10px">${items.map((d) => {
+  $("downloads").innerHTML = items.length ? `<div class="rows">${items.map((d) => {
     const pct = d.total ? (d.done / d.total) * 100 : 0;
     const what = { waiting: "Starting…", downloading: `${bytes(d.done)} of ${d.total ? bytes(d.total) : "?"}${d.speed ? `, ${bytes(d.speed)}/s` : ""}${d.speed && d.total ? `, ${duration((d.total - d.done) / d.speed)} left` : ""}`,
       done: d.model_id ? `Done, in llama-swap as ${d.model_id}` : d.register_error ? `Done, not added to llama-swap: ${d.register_error}` : "Done", failed: `Failed: ${d.error}`, cancelled: "Stopped (give the same link again to resume)" }[d.state];
     const btn = ["waiting", "downloading"].includes(d.state) ? "Stop" : "Clear";
-    return `<div class="row"><div class="row__head"><span class="dot" data-state="${d.state === "done" ? "ready" : d.state === "failed" ? "failed" : "starting"}"></span>
+    return `<div class="row"><span class="dot" data-state="${d.state === "done" ? "ready" : d.state === "failed" ? "failed" : "starting"}"></span>
       <div class="row__title"><b>${esc(d.file)}</b><small>${esc(what)}</small>
       ${d.state === "downloading" ? `<div class="progress"><div style="width:${pct.toFixed(1)}%"></div></div>` : ""}</div>
       <span class="row__side">${esc(home(d.folder))}</span>
-      <span class="row__actions"><button class="btn btn-small" data-dl="${d.id}">${btn}</button></span></div></div>`;
+      <span class="row__actions"><button class="btn btn-small" data-dl="${d.id}">${btn}</button></span></div>`;
   }).join("")}</div>` : "";
   if (items.some((d) => d.state === "done") && !drawDownloads.rescanned) { drawDownloads.rescanned = true; loadFiles(); }
   if (!items.some((d) => d.state === "done")) drawDownloads.rescanned = false;
@@ -563,10 +708,10 @@ function updateAddDest() {
   const reg = ["llm", "checkpoint"].includes(k);
   $("add-register-label").hidden = !reg;
   $("add-dest").textContent = `Saved in ${home(folder)}.${reg ? ` With the box ticked it joins llama-swap with the shared flags: tune its line in ${home(r.models_yaml || "config/models.yaml")} afterwards (context size…).` : " Not added to llama-swap on its own: use it in a model's line in models.yaml."}`
-    + ` A Hugging Face file link (its page or its download link) to a .gguf or .safetensors file. A split GGUF (-00001-of-00003) brings all its parts; a stopped download resumes when the link is given again.`;
+    + ` Paste a Hugging Face link (the file's page or its download link) to a .gguf or .safetensors file. A split GGUF (-00001-of-00003) brings all its parts; a stopped download resumes when the link is given again.`;
 }
 
-// ---------- Outside llama-swap ----------
+// ---------- Processes ----------
 
 function drawOutside() {
   const l = state.live;
@@ -575,28 +720,77 @@ function drawOutside() {
   for (const p of l.outside) {
     if (p.unit) running.add(p.unit);
     const extra = p.props ? `${p.props.n_ctx ? `${Number(p.props.n_ctx).toLocaleString()} context` : ""}${p.props.sleeping ? ", sleeping" : ""}` : p.api_error ? "API not answering" : "";
-    rows.push(`<div class="row"><div class="row__head"><span class="dot" data-state="ready"></span>
+    rows.push(`<div class="row"><span class="dot" data-state="ready"></span>
       <div class="row__title"><b>${esc(p.unit ? p.unit.replace(/\.service$/, "") : p.name)}</b> ${tag(p.name)}
       <small>${esc(p.files.map((f) => f.split("/").pop()).join(", ") || home(p.argv.join(" ")))}</small></div>
-      <span class="row__side">${esc(`${gib(p.vram)} GiB VRAM, port ${p.port ?? "?"}`)}${extra ? `<br>${esc(extra)}` : ""}</span><span></span></div></div>`);
+      <span class="row__side">${esc(`${gib(p.vram)} GiB VRAM, port ${p.port ?? "?"}`)}${extra ? `<br>${esc(extra)}` : ""}</span><span></span></div>`);
   }
   for (const u of l.units) {
     if (running.has(u.unit)) continue;
-    rows.push(`<div class="row"><div class="row__head"><span class="dot" data-state="${u.state === "active" ? "ready" : u.state === "failed" ? "failed" : "stopped"}"></span>
+    rows.push(`<div class="row"><span class="dot" data-state="${u.state === "active" ? "ready" : u.state === "failed" ? "failed" : "stopped"}"></span>
       <div class="row__title"><b>${esc(u.unit.replace(/\.service$/, ""))}</b> ${tag(u.state === "active" ? "running" : u.state || "?", u.state === "failed" ? "rose" : "")}
       <small>${esc(u.description || "")}${u.files?.length ? ` (${esc(u.files.map((f) => f.split("/").pop()).join(", "))})` : ""}</small></div>
-      <span class="row__side"></span><span></span></div></div>`);
+      <span class="row__side"></span><span></span></div>`);
   }
-  $("outside").innerHTML = rows.join("") || `<p class="empty">Nothing: every model goes through llama-swap.</p>`;
+  $("outside").innerHTML = rows.join("") || `<p class="empty">None: every model goes through llama-swap.</p>`;
 }
 
 function drawGpuProcs() {
   const procs = state.live.gpu_procs;
   const role = (p) => p.role === "swap" ? tag(`llama-swap: ${p.model}`, "violet") : p.role === "outside" ? tag("outside llama-swap", "amber") : "";
   $("gpu-procs").innerHTML = `<table class="list"><thead><tr><th>Process</th><th></th><th class="num">VRAM</th><th class="num">Shared</th></tr></thead><tbody>
-    ${procs.map((p) => `<tr><td title="${esc(p.cmd || "")}">${esc(p.name)} <span class="mono" style="color:var(--muted)">${esc(p.pid)}</span></td><td>${role(p)}</td>
+    ${procs.map((p) => `<tr><td title="${esc(p.cmd || "")}">${esc(p.name)} <span class="mono muted">${esc(p.pid)}</span></td><td>${role(p)}</td>
       <td class="num">${esc(bytes(p.vram))}</td><td class="num">${p.gtt ? esc(bytes(p.gtt)) : ""}</td></tr>`).join("")}</tbody></table>`;
 }
+
+// ---------- The drawer ----------
+
+function openDrawer(type, id) {
+  state.drawer = { type, id };
+  state.drawn.drawer = null;
+  if (!$("drawer").open) $("drawer").showModal();
+  draw();
+  if (type === "request" && !state.reqs[id]) {
+    api(`api/request?key=${id}`)
+      .then((r) => { state.reqs[id] = r; })
+      .catch((err) => { state.reqs[id] = { error: err.message }; })
+      .finally(() => { state.drawn.drawer = null; draw(); });
+  }
+}
+
+function drawDrawer() {
+  const d = state.drawer;
+  if (!d) return;
+  let sig, content;
+  if (d.type === "model") {
+    const m = state.live.swap.models.find((x) => x.id === d.id);
+    sig = m && [m.state, m.in_use, m.ready_since, m.last_use, m.process && [m.process.pid, Math.round(m.process.vram / 2 ** 24), Math.round(m.process.rss / 2 ** 24), m.process.cpu],
+      state.logs[d.id], !!state.files, state.access];
+    content = () => (m ? modelDrawer(m) : { title: d.id, sub: "", body: `<p class="empty">This model left llama-swap's list.</p>` });
+  } else if (d.type === "file") {
+    const f = state.files?.files.find((x) => x.path === d.id);
+    sig = [f?.mtime, f && usedBy(f)];
+    content = () => (f ? fileDrawer(f) : { title: "File", sub: "", body: `<p class="empty">This file isn't on disk any more.</p>` });
+  } else {
+    sig = [!!state.reqs[d.id], !!state.live.swap.activity.find((x) => x.key === d.id)];
+    content = () => requestDrawer(d.id);
+  }
+  once("drawer", [d, sig], () => {
+    const c = content();
+    $("drawer-title").textContent = c.title;
+    $("drawer-sub").innerHTML = c.sub;
+    $("drawer-body").innerHTML = c.body;
+    for (const pre of $("drawer-body").querySelectorAll("pre.log")) if (d.type === "model") pre.scrollTop = pre.scrollHeight;
+  });
+}
+
+$("drawer-close").addEventListener("click", () => $("drawer").close());
+$("drawer").addEventListener("click", (e) => { if (e.target === $("drawer")) $("drawer").close(); }); // the backdrop
+$("drawer").addEventListener("close", () => {
+  state.drawer = null;
+  state.drawn.drawer = null;
+  if (state.live) draw();
+});
 
 // ---------- Events ----------
 
@@ -604,31 +798,23 @@ document.addEventListener("click", async (e) => {
   const b = e.target.closest("button");
   if (!b) return;
   const d = b.dataset;
-  if (d.toggle) {
-    state.open.has(d.toggle) ? state.open.delete(d.toggle) : state.open.add(d.toggle);
-    state.drawn.models = state.drawn.files = null;
-    draw();
-  } else if (d.req) {
-    const key = Number(d.req);
-    state.req = state.req === key ? null : key;
-    draw();
-    if (state.req === key && !state.reqs[key]) {
-      try { state.reqs[key] = await api(`api/request?key=${key}`); } catch (err) { state.reqs[key] = { error: err.message }; }
-      draw();
-    }
+  if (d.open) {
+    openDrawer(d.open, d.open === "request" ? Number(d.id) : d.id);
+  } else if (d.tab) {
+    showTab(d.tab);
+    history.replaceState(null, "", `#${d.tab}`);
   } else if (d.load) {
     b.disabled = true;
-    act("api/model", { action: "load", model: d.load }, "Loading… (another loaded model is unloaded first)");
+    act("api/model", { action: "load", model: d.load }, "Loading… (the model loaded before is unloaded first)");
   } else if (d.unload) {
     b.disabled = true;
     act("api/model", { action: "unload", model: d.unload }, "Unloaded");
   } else if (d.cancel) {
     b.disabled = true;
-    act("api/request/cancel", { id: d.cancel }, "Request cut");
+    act("api/request/cancel", { id: d.cancel }, "Request cancelled");
   } else if (d.log) {
     b.disabled = true;
     try { state.logs[d.log] = (await api(`api/log?model=${encodeURIComponent(d.log)}`)).log; } catch (err) { toast(err.message, true); }
-    state.drawn.models = null;
     draw();
   } else if (d.kind) {
     state.modelKind = d.kind;
@@ -642,6 +828,15 @@ document.addEventListener("click", async (e) => {
   } else if (d.dl) {
     act("api/download", { cancel: Number(d.dl) });
   }
+});
+
+// Arrow keys move between the tabs
+$("tab-models").parentElement.addEventListener("keydown", (e) => {
+  if (!["ArrowLeft", "ArrowRight"].includes(e.key)) return;
+  const i = (TABS.indexOf(state.tab) + (e.key === "ArrowRight" ? 1 : TABS.length - 1)) % TABS.length;
+  showTab(TABS[i]);
+  history.replaceState(null, "", `#${TABS[i]}`);
+  $(`tab-${TABS[i]}`).focus();
 });
 
 $("unload-all").addEventListener("click", () => act("api/unload-all", {}, "Every model unloaded"));
@@ -697,6 +892,8 @@ $("pause").addEventListener("click", () => {
   if (!state.paused) refresh();
 });
 
+showTab(location.hash.slice(1));
+window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 refresh();
 loadFiles();
 setInterval(() => { if (!state.paused && !document.hidden) refresh(); }, 2000);

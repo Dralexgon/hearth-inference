@@ -14,10 +14,7 @@
     <header>
       <div class="brand">
         <img src="logo.svg" alt="">
-        <div>
-          <h1>Models monitor</h1>
-          <p>What holds the GPU, what waits for it, and every model file.</p>
-        </div>
+        <h1>Models monitor</h1>
       </div>
       <div class="header-actions">
         <button id="pause" class="btn btn-ghost" type="button" aria-pressed="false" title="Pause or resume the live updates (every 2 s)">
@@ -66,69 +63,99 @@
 
     <div id="alert" class="alert" role="alert" hidden></div>
 
+    <!-- The GPU: what holds it now, the VRAM by holder, what waits, and its vitals -->
     <section class="bay" id="bay" aria-label="The GPU">
-      <p class="now__empty">Reading the GPU…</p>
+      <div class="bay__now" id="now"><p class="muted">Reading the GPU…</p></div>
+      <div id="meter"></div>
+      <div id="queue"></div>
+      <div class="vitals" id="vitals"></div>
     </section>
 
-    <section aria-labelledby="models-title">
-      <div class="section-head">
-        <h2 id="models-title">Models in llama-swap <small id="models-count"></small></h2>
-        <div class="toolbar" style="margin:0">
-          <div class="segmented" id="model-kinds" role="group" aria-label="Kind of model"></div>
-          <div class="segmented" id="model-censor" role="group" aria-label="Uncensored or not"></div>
-          <button id="unload-all" class="btn btn-small" type="button" hidden>Unload all</button>
+    <div class="layout">
+      <div class="main">
+        <div class="tabs" role="tablist" aria-label="Views">
+          <button type="button" role="tab" id="tab-models" data-tab="models" aria-controls="view-models">Models <span class="count" id="models-count"></span></button>
+          <button type="button" role="tab" id="tab-files" data-tab="files" aria-controls="view-files">Files <span class="count" id="files-count"></span></button>
+          <button type="button" role="tab" id="tab-processes" data-tab="processes" aria-controls="view-processes">Processes <span class="count" id="processes-count"></span></button>
         </div>
+
+        <!-- llama-swap's models -->
+        <section class="view" id="view-models" role="tabpanel" aria-labelledby="tab-models">
+          <div class="toolbar">
+            <div class="segmented" id="model-kinds" role="group" aria-label="Kind of model"></div>
+            <div class="segmented" id="model-censor" role="group" aria-label="Uncensored or not"></div>
+            <span class="toolbar__gap"></span>
+            <button id="unload-all" class="btn btn-small" type="button" hidden>Unload all</button>
+          </div>
+          <p class="hint">A request names its model: llama-swap loads it and unloads the one before. An idle model unloads on its own. Each bar is the model's size on disk, on the same scale as the VRAM above.</p>
+          <div id="models"></div>
+        </section>
+
+        <!-- Every model file on disk, and Add model -->
+        <section class="view" id="view-files" role="tabpanel" aria-labelledby="tab-files" hidden>
+          <div class="toolbar">
+            <label class="search"><span class="visually-hidden">Search the files</span>
+              <input id="search" type="search" placeholder="Search a name, family or quant" autocomplete="off">
+            </label>
+            <span class="toolbar__gap"></span>
+            <button id="rescan" class="btn btn-small" type="button" hidden>Rescan</button>
+            <button id="add-model" class="btn btn-primary btn-small" type="button" hidden aria-expanded="false" aria-controls="add-form">Add model</button>
+          </div>
+          <div class="segmented segmented--wide" id="file-kinds" role="group" aria-label="Kind of file"></div>
+          <form class="add" id="add-form" hidden>
+            <label for="add-url"><b>Download a model file</b></label>
+            <div class="add__row">
+              <input id="add-url" type="url" required placeholder="https://huggingface.co/<user>/<repo>/blob/main/<file>.gguf" autocomplete="off" spellcheck="false">
+              <select id="add-kind" aria-label="What it is"></select>
+              <button class="btn btn-primary" type="submit">Download</button>
+            </div>
+            <label class="check" id="add-register-label"><input id="add-register" type="checkbox" checked> Add it to llama-swap when done (config/models.yaml)</label>
+            <p class="hint" id="add-dest"></p>
+          </form>
+          <div id="downloads"></div>
+          <div class="rows" id="files"><p class="empty">Reading the model files…</p></div>
+        </section>
+
+        <!-- Everything else on the GPU -->
+        <section class="view" id="view-processes" role="tabpanel" aria-labelledby="tab-processes" hidden>
+          <h2>Model servers outside llama-swap</h2>
+          <p class="hint">Started without llama-swap. While one holds the VRAM, a llama-swap text model falls back to the CPU.</p>
+          <div class="rows" id="outside"></div>
+          <h2>Everything on the GPU</h2>
+          <div class="table-wrap" id="gpu-procs"></div>
+        </section>
       </div>
-      <p class="hint">A request names its model: llama-swap loads it and unloads the one before. Idle models unload on their own.</p>
-      <div class="rows" id="models"></div>
-    </section>
 
-    <section aria-labelledby="requests-title">
-      <div class="section-head"><h2 id="requests-title">Last requests <small id="requests-count"></small></h2></div>
-      <div class="table-wrap" id="requests"></div>
-    </section>
-
-    <section aria-labelledby="files-title">
-      <div class="section-head">
-        <h2 id="files-title">Files on disk <small id="files-count"></small></h2>
-        <div class="toolbar" style="margin:0">
-          <button id="rescan" class="btn btn-small" type="button" hidden>Rescan</button>
-          <button id="add-model" class="btn btn-primary btn-small" type="button" hidden aria-expanded="false" aria-controls="add-form">Add model</button>
+      <!-- Requests: running now, then the last ones -->
+      <aside class="activity" aria-labelledby="activity-title">
+        <div class="activity__head">
+          <h2 id="activity-title">Requests</h2>
+          <span class="muted small" id="requests-count"></span>
         </div>
-      </div>
-      <form class="add" id="add-form" hidden>
-        <label for="add-url"><b>Download a model file</b></label>
-        <div class="add__row">
-          <input id="add-url" type="url" required placeholder="https://huggingface.co/<user>/<repo>/blob/main/<file>.gguf" autocomplete="off" spellcheck="false">
-          <select id="add-kind" aria-label="What it is"></select>
-          <button class="btn btn-primary" type="submit">Download</button>
-        </div>
-        <label class="check" id="add-register-label"><input id="add-register" type="checkbox" checked> Add it to llama-swap when done (config/models.yaml)</label>
-        <p class="hint" id="add-dest" style="margin:0"></p>
-      </form>
-      <div id="downloads"></div>
-      <div class="toolbar">
-        <label class="search"><span class="visually-hidden">Search the files</span>
-          <input id="search" type="search" placeholder="Search a name, file, family or quant" autocomplete="off">
-        </label>
-        <div class="segmented" id="file-kinds" role="group" aria-label="Kind of file"></div>
-      </div>
-      <div class="rows" id="files"><p class="empty">Reading the model files…</p></div>
-    </section>
-
-    <section aria-labelledby="outside-title">
-      <div class="section-head"><h2 id="outside-title">Outside llama-swap</h2></div>
-      <p class="hint">Model servers started without llama-swap. While one holds the VRAM, a llama-swap text model falls back to the CPU.</p>
-      <div class="rows" id="outside"></div>
-      <h2 style="margin:24px 0 10px">Everything on the GPU</h2>
-      <div class="table-wrap" id="gpu-procs"></div>
-    </section>
+        <div id="requests"></div>
+      </aside>
+    </div>
 
     <footer>
       <span id="info"></span>
       <span>Made by Dralexgon</span>
     </footer>
   </main>
+
+  <!-- Details of a model, a file or a request -->
+  <dialog id="drawer" class="drawer" aria-labelledby="drawer-title">
+    <div class="drawer__head">
+      <div class="drawer__titles">
+        <h2 id="drawer-title"></h2>
+        <div id="drawer-sub" class="drawer__sub"></div>
+      </div>
+      <button type="button" class="btn btn-ghost drawer__close" id="drawer-close" aria-label="Close">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="drawer__body" id="drawer-body"></div>
+  </dialog>
+
   <div id="toast" class="toast" role="status" hidden></div>
 </body>
 </html>

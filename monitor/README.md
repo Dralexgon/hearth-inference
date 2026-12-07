@@ -10,25 +10,31 @@ two apps can't fill the VRAM at once.
   refreshes every 2 s (**Live** pauses it, and it stops while the tab is hidden).
   `--port` changes the port, `--swap` (or `$LLAMA_SWAP_URL`) llama-swap's address (default
   `http://127.0.0.1:8094`).
-- **The GPU**: one bar for the VRAM, split by who holds it (from each process's DRM fdinfo): the
-  text model in violet, the image model in blue, servers outside llama-swap in amber, the desktop
-  in teal, the driver hatched. Under it, the model that is loaded, how long ago, and when it will
-  unload on its own (`ttl` in llama-swap's config, 10 min), with **Unload**; then the requests
-  running or waiting for the GPU, which app sent them (from the User-Agent) and **Cancel**. GPU
-  busy, temperature, power, shared memory and RAM come from the amdgpu sysfs.
-- **Models in llama-swap**: every model in its config (the Nix-made base and `config/models.yaml`,
-  macros expanded), text or image, with its state, its command
-  line, **Load** / **Unload** and its log. An entry whose file isn't on disk any more is tagged
-  **file missing** (entries are never removed on their own).
-- **Last requests**: every request llama-swap answered, kept in SQLite
+- **The page**: the GPU bay on top, then three tabs (**Models**, **Files**, **Processes**, also as
+  `#models`, `#files`, `#processes` in the address) with **Requests** beside them. A click on a
+  model, a file or a request opens its details in a drawer on the right.
+- **The GPU bay**: what holds the GPU, in big type (the loaded model, answering who, when it will
+  unload on its own: `ttl` in llama-swap's config, 10 min), with **Unload**. Under it the VRAM
+  gauge, split by who holds it (from each process's DRM fdinfo): the text model in violet, the
+  image model in blue, servers outside llama-swap in amber, the desktop in teal, the driver
+  hatched; a GiB scale, and the dashed line past which Hyprland crashes (~15.4 GB). Then the
+  requests running or waiting for the GPU, which app sent them (from the User-Agent) and
+  **Cancel**. Last, GPU busy, temperature, power, shared memory and RAM (amdgpu sysfs), each with
+  a sparkline of the last 5 minutes the page was open.
+- **Models**: every model in llama-swap's config (the Nix-made base and `config/models.yaml`,
+  macros expanded), grouped text / image, with **Load** / **Unload**. Each row has a bar of its
+  size (on disk, or in VRAM when loaded) on the same scale as the gauge, so what fits shows at a
+  glance. Its drawer has the state, the files, the command line and the log. An entry whose
+  file isn't on disk any more is tagged **file missing** (entries are never removed on their own).
+- **Requests**: every request llama-swap answered, kept in SQLite
   (`~/.local/share/models-monitor/requests.db`, `--db` or `$MODELS_MONITOR_DB` to move it;
   `history.py`), so the list survives llama-swap restarts. On each of llama-swap's activity events
   the monitor saves the request: model, status, tokens (in, cached, out, drafted), speeds,
   duration, who sent it (the app, from the User-Agent: Open WebUI is the `aiohttp` one), and
   llama-swap's capture: the request and response headers and bodies (its `Authorization` is
   already hidden). A capture too big for llama-swap's capture buffer (5 MB by default, so big
-  pictures) is saved without it. Click a request's time to see all of it (signed-in only).
-- **Files on disk**: every `.gguf` under `~/dev/ai`, and the image models in
+  pictures) is saved without it. Click a request to see all of it in the drawer (signed-in only).
+- **Files**: every `.gguf` under `~/dev/ai`, and the image models in
   `image-models/` (checkpoints, diffusion models, text encoders, VAEs, LoRAs, upscalers).
   GGUF headers give parameters, quant, context, layers, chat template and all the metadata;
   safetensors headers give the size, dtype and model family (SDXL, FLUX, Z-Image, Chroma), and for
@@ -45,7 +51,7 @@ two apps can't fill the VRAM at once.
   written as `.part` until complete: **Stop** keeps it, and the same link given again resumes it.
   It checks the disk space first, and sends `~/.cache/huggingface/token` to Hugging Face when there
   is one (gated models), never to another host after a redirect.
-- **Outside llama-swap**: any `llama-server` / `sd-server` started without it, and every process
+- **Processes**: any `llama-server` / `sd-server` started without it, and every process
   using the GPU.
 - llama-swap has an API key (its public Funnel: `~/dev/ai/llama-funnel`): the monitor sends the one
   in `~/dev/ai/llama-funnel/api-key` (or `$LLAMA_API_KEY_FILE`) when it exists.
