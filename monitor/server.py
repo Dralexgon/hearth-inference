@@ -34,6 +34,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from http.cookies import CookieError, SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -1004,6 +1005,7 @@ class Live:
         self.prev = {}  # pid -> (cpu_ticks, time)
         self.lock = threading.Lock()
         self.sample_lock = threading.Lock()
+        self.compute_lock = threading.Lock()
         self.names = lspci_names()
         self.boot = time.time() - float(read("/proc/uptime", "0").split()[0])
         self.pool = ThreadPoolExecutor(4)
@@ -1014,9 +1016,13 @@ class Live:
         with self.lock:
             if self.last[1] is not None and time.monotonic() - self.last[0] < 1:
                 return self.last[1]
-        data = self._sample()
-        with self.lock:
-            self.last = (time.monotonic(), data)
+        with self.compute_lock:
+            with self.lock:  # sampled while this one waited
+                if self.last[1] is not None and time.monotonic() - self.last[0] < 1:
+                    return self.last[1]
+            data = self._sample()
+            with self.lock:
+                self.last = (time.monotonic(), data)
         return data
 
     def cpu_percent(self, pid, ticks):
@@ -1188,32 +1194,64 @@ class Live:
 #   "private" + "start"  may also act: load / unload, cancel a request, Add model, Rescan
 # Everyone else gets a read-only page without the private details. The hub not answering = nobody.
 HUB_ME = os.environ.get("MODELS_MONITOR_HUB_ME", "http://127.0.0.1:7420/api/me")
-NOBODY = {"full": False, "act": False, "login": None}
-FULL = {"full": True, "act": True, "login": None}
+# "in": may open the page at all. Signed out = nothing but the way to the portal's sign-in.
+NOBODY = {"full": False, "act": False, "login": None, "in": False}
+FULL = {"full": True, "act": True, "login": None, "in": True}
 _viewers = {}  # Cookie header -> (time, access)
 _viewers_lock = threading.Lock()
 
 
-def hub_access(cookie):
-    if not cookie:
-        return NOBODY
+def hub_session(cookie_header):
+    """The hub's session cookie alone: the other cookies of the address (Life Manager's…) stay here."""
+    jar = SimpleCookie()
+    try:
+        jar.load(cookie_header or "")
+    except CookieError:
+        return None
+    value = jar["hub_session"].value if "hub_session" in jar else ""
+    return value if re.fullmatch(r"[A-Za-z0-9_\-]{16,128}", value) else None
+
+
+def hub_access(cookie_header):
+    session = hub_session(cookie_header)
+    if not session:
+        return NOBODY  # no hub session: nobody, without asking the hub
     with _viewers_lock:
-        hit = _viewers.get(cookie)
+        hit = _viewers.get(session)
         if hit and time.monotonic() - hit[0] < 10:
             return hit[1]
     try:
-        req = urllib.request.Request(HUB_ME, headers={"Cookie": cookie})
+        req = urllib.request.Request(HUB_ME, headers={"Cookie": f"hub_session={session}"})
         with urllib.request.urlopen(req, timeout=3) as res:
             me = json.loads(res.read())
         perms = set(me.get("perms") or [])
-        access = {"full": "private" in perms, "act": {"private", "start"} <= perms, "login": me.get("login")}
+        login = me.get("login") or None
+        access = {"full": bool(login) and "private" in perms, "act": bool(login) and {"private", "start"} <= perms,
+                  "login": login, "in": bool(login)}
     except Exception:  # noqa: BLE001
         return NOBODY  # not cached: the next request asks again
     with _viewers_lock:
         if len(_viewers) > 1000:
             _viewers.clear()
-        _viewers[cookie] = (time.monotonic(), access)
+        _viewers[session] = (time.monotonic(), access)
     return access
+
+
+_seen = {}  # (login, ip, what) -> when it was last written to the journal
+_seen_lock = threading.Lock()
+
+
+def note(login, ip, what, every=1800):
+    """One line in the journal (journalctl --user -u hub-models-monitor): who opened the page or
+    was refused something, and from where. The same login + IP + what once per `every` seconds."""
+    key = (login, ip, what)
+    with _seen_lock:
+        if time.monotonic() - _seen.get(key, -every) < every:
+            return
+        if len(_seen) > 5000:
+            _seen.clear()
+        _seen[key] = time.monotonic()
+    print(f"{login or '(signed out)'} from {ip or '?'}: {what}", flush=True)
 
 
 def redact(value):
@@ -1246,20 +1284,46 @@ def clean_argv(argv):
     return out
 
 
+KNOWN_CLIENTS = {name for _, name in CLIENTS}
+
+
+def public_who(name):
+    """For visitors: an app from the known list, never an IP or a raw User-Agent."""
+    return name if name in KNOWN_CLIENTS else "another app"
+
+
+def public_gpu_procs(procs):
+    """For visitors: the model servers by name, the desktop's apps only as one total (which apps
+    are open, a game, a browser, is nobody else's business)."""
+    shown = [{k: v for k, v in p.items() if k not in ("cmd", "unit")} for p in procs if p["role"] != "other"]
+    desktop = [p for p in procs if p["role"] == "other"]
+    if desktop:
+        shown.append({"pid": None, "name": "Desktop and apps", "role": "other", "model": None,
+                      "vram": sum(p["vram"] for p in desktop), "gtt": sum(p["gtt"] or 0 for p in desktop)})
+    return sorted(shown, key=lambda p: -p["vram"])
+
+
 def public_live(data):
-    """/api/live as a visitor sees it: no other apps' command lines or IPs, no download state,
-    and ~ instead of the home folder."""
+    """/api/live as a visitor sees it: no other apps' command lines, names or IPs, no download
+    state, and ~ instead of the home folder."""
     swap = data["swap"]
     return redact({
         **data,
         "home": "~",
-        "swap": {**swap, "inflight": [{k: v for k, v in r.items() if k != "ip"} for r in swap["inflight"]],
+        "swap": {**swap,
+                 "inflight": [{**{k: v for k, v in r.items() if k != "ip"}, "client": public_who(r["client"])}
+                              for r in swap["inflight"]],
+                 "activity": [{**a, "who": public_who(a.get("who"))} for a in swap["activity"]],
                  "models": [{**m, "argv": clean_argv(m["argv"])} for m in swap["models"]]},
         "outside": [{**p, "argv": clean_argv(p["argv"])} for p in data["outside"]],
-        "gpu_procs": [{k: v for k, v in p.items() if k not in ("cmd", "unit")} for p in data["gpu_procs"]],
+        "gpu_procs": public_gpu_procs(data["gpu_procs"]),
         "units": [{**u, "argv": clean_argv(u["argv"])} for u in data["units"]],
         "downloads": [],
     })
+
+
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+       "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'")
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -1281,9 +1345,20 @@ class Handler(SimpleHTTPRequestHandler):
         return host in {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
 
     def _access(self):
-        if not any(self.headers.get(h) for h in ("X-Forwarded-Proto", "X-Forwarded-Host", "X-Forwarded-For")):
+        if not self._proxied():
             return FULL  # straight from this PC
         return hub_access(self.headers.get("Cookie"))
+
+    def _proxied(self):
+        return any(self.headers.get(h) for h in ("X-Forwarded-Proto", "X-Forwarded-Host", "X-Forwarded-For"))
+
+    def _ip(self):
+        # tailscaled's X-Forwarded-For (the visitor's address), passed on by nginx
+        return (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()[:64] or None
+
+    def _signed_out(self):
+        """Signed out: no data at all, the page goes to the portal's sign-in."""
+        return self._json({"error": "sign in on the portal to open the Models monitor", "signin": True}, 401)
 
     def _json(self, data, code=200):
         body = json.dumps(data).encode()
@@ -1297,6 +1372,11 @@ class Handler(SimpleHTTPRequestHandler):
     def end_headers(self):
         if not self.path.startswith("/api/"):
             self.send_header("Cache-Control", "no-cache")
+        # The page shares the hub's address: a script injected here could use the hub as Alex.
+        # Only our own files run (no inline script); style attributes are drawn by app.js.
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "same-origin")
         super().end_headers()
 
     def do_GET(self):
@@ -1306,7 +1386,13 @@ class Handler(SimpleHTTPRequestHandler):
         if not url.path.startswith("/api/"):
             return super().do_GET()
         access = self._access()
-        you = {"access": {"full": access["full"], "act": access["act"]}}
+        if not access["in"]:
+            return self._signed_out()
+        if self._proxied() and url.path == "/api/live":
+            perms = "can act" if access["act"] else "sees everything" if access["full"] else "read-only"
+            note(access["login"], self._ip(), f"opened the Models monitor ({perms})")
+        # login: the portal account looking (None straight from this PC)
+        you = {"access": {"full": access["full"], "act": access["act"], "login": access["login"]}}
         if url.path == "/api/live":
             data = {**self.live.sample(), "downloads": self.downloads.list()}
             return self._json({**(data if access["full"] else public_live(data)), **you})
@@ -1317,13 +1403,15 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({**(data if access["full"] else redact(data)), **you})
         if url.path == "/api/request":
             if not access["full"]:
-                return self._json({"error": "sign in on the hub to read the requests"}, 403)
+                note(access["login"], self._ip(), "REFUSED a request's contents (no private permission)", every=60)
+                return self._json({"error": "your account may not read the requests (it needs the private permission)"}, 403)
             key = dict(urllib.parse.parse_qsl(url.query)).get("key", "")
             r = self.swap.history.get(int(key)) if key.isdigit() else None
             return self._json(r if r else {"error": "no such request"}, 200 if r else 404)
         if url.path == "/api/log":
             if not access["full"]:
-                return self._json({"error": "sign in on the hub to read the logs"}, 403)
+                note(access["login"], self._ip(), "REFUSED a model's log (no private permission)", every=60)
+                return self._json({"error": "your account may not read the logs (it needs the private permission)"}, 403)
             model = dict(urllib.parse.parse_qsl(url.query)).get("model", "")
             if model not in {m["id"] for m in self.live.sample()["swap"]["models"]}:
                 return self._json({"error": "no such model"}, 404)
@@ -1333,8 +1421,14 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self):
         if not self._host_ok():
             return self._json({"error": "bad host"}, 403)
-        if not self._access()["act"]:
-            return self._json({"error": "read-only: sign in on the hub (with the start permission) to do this"}, 403)
+        access = self._access()
+        if not access["in"]:
+            return self._signed_out()
+        if not access["act"]:
+            note(access["login"], self._ip(), f"REFUSED POST {self.path[:80]} (no start permission)", every=60)
+            return self._json({"error": "read-only: your account may not do this (it needs the private and start permissions)"}, 403)
+        if self._proxied():
+            note(access["login"], self._ip(), f"POST {self.path[:80]}", every=0)
         origin = self.headers.get("Origin")
         # Through the websites hub (nginx at <hub>/models-monitor/): the page's address is in X-Forwarded-Host
         if origin and urlparse(origin).netloc not in {self.headers.get("Host"), self.headers.get("X-Forwarded-Host")}:

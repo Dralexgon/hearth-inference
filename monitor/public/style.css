@@ -29,6 +29,7 @@
   --ease-smooth: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
   --shadow-sm: 0 1px 3px rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);
+  --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
 }
 
 :root[data-theme="dark"] {
@@ -321,3 +322,157 @@ footer { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wr
 .check { display: flex; align-items: center; gap: 8px; margin: 8px 0 4px; font-size: 0.9rem; cursor: pointer; }
 .check[hidden] { display: none; }
 .check input { accent-color: var(--accent, currentColor); }
+
+/* Top right: the portal's account, copied from ~/dev/web/portal/style.css (keep them alike) */
+.header-actions { align-items: center; }
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ---------- Account menu (same shape as the Wholmund wiki's) ---------- */
+
+/* A round avatar with the account's initial, in one of the card tints */
+.avatar {
+  --tint: var(--violet);
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  font-weight: 700;
+  font-size: 0.95rem;
+  color: #fff;
+  background: linear-gradient(to bottom right, var(--tint), color-mix(in srgb, var(--tint) 60%, #d946ef));
+  user-select: none;
+}
+.avatar[data-tint="sky"] { --tint: var(--sky); }
+.avatar[data-tint="amber"] { --tint: var(--amber); }
+.avatar[data-tint="emerald"] { --tint: var(--emerald); }
+.avatar[data-tint="rose"] { --tint: var(--rose); }
+.avatar--big { width: 40px; height: 40px; font-size: 1.05rem; }
+
+.account { position: relative; }
+.account__button {
+  display: block;
+  list-style: none;
+  cursor: pointer;
+  border-radius: 50%;
+}
+.account__button::-webkit-details-marker { display: none; }
+.account__button .avatar {
+  box-shadow: 0 0 0 2px var(--canvas), 0 0 0 3px var(--line);
+  transition: box-shadow 0.15s, transform 0.3s var(--ease-spring);
+}
+.account__button:hover .avatar,
+.account[open] .account__button .avatar {
+  box-shadow: 0 0 0 2px var(--canvas), 0 0 0 4px var(--accent);
+}
+.account__button:active .avatar { transform: scale(0.94); }
+.account__button:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+
+.account__menu {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  width: max-content;
+  min-width: 240px;
+  max-width: min(360px, calc(100vw - 32px));
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+  transform-origin: top right;
+  animation: menu-in 0.18s var(--ease-smooth);
+}
+@keyframes menu-in { from { opacity: 0; transform: scale(0.96) translateY(-4px); } }
+
+.account__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px 12px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+.account__who { min-width: 0; }
+header .account__name {
+  margin: 0;
+  color: var(--fg);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+header .account__role { margin: 0; font-size: 0.75rem; color: var(--muted); }
+
+.account__theme {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  margin: 0 4px 6px;
+  background: var(--raised);
+  border-radius: 10px;
+}
+.account__theme-choice {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 6px;
+  font-size: 0.75rem;
+  color: var(--muted);
+  background: none;
+  border: 0;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: color 0.15s, background 0.15s;
+}
+.account__theme-choice:hover { color: var(--fg); }
+.account__theme-choice[aria-checked="true"] {
+  color: var(--fg);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+.account__theme-choice:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.account__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  font-size: 0.9rem;
+  text-align: left;
+  background: none;
+  border: 0;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.account__item:hover,
+.account__item:focus-visible { background: var(--raised); outline: none; }
+.account__sep { height: 1px; margin: 6px 0; background: var(--line); }
+
+.account__theme-choice svg,
+.account__item svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.account__item svg { color: var(--muted); }

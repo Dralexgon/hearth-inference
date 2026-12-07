@@ -60,8 +60,25 @@ async function api(path, body) {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && data.signin) toSignIn();
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
+}
+
+// Signed out, nothing is shown: off to the portal's sign-in, which sends back here (it wants the
+// raw path). Sent there less than 30 s ago and still signed out: say so instead of looping.
+function toSignIn() {
+  if (toSignIn.done) return;
+  toSignIn.done = true;
+  let last = 0;
+  try { last = Number(sessionStorage.getItem("signin-at")) || 0; } catch {}
+  if (Date.now() - last < 30000) {
+    $("alert").textContent = "Sign in on the portal to open the Models monitor (the sign-in didn't come through: try again from the portal).";
+    $("alert").hidden = false;
+    return;
+  }
+  try { sessionStorage.setItem("signin-at", String(Date.now())); } catch {}
+  location.replace(`/?signin=${location.pathname}`);
 }
 
 function toast(text, error = false) {
@@ -80,6 +97,58 @@ async function act(path, body, done) {
     refresh();
   } catch (e) { toast(e.message, true); }
 }
+
+// ---------- Top right: the portal's account, drawn like the portal's own header ----------
+// Through the portal: Sign in, or the round avatar and its menu. Straight on this PC (port 8480)
+// there's no portal session: neither.
+
+const TINTS = ["violet", "sky", "amber", "emerald", "rose"]; // the portal's, same pick per name
+const initial = (name) => (name.match(/[a-z0-9]/i) || ["?"])[0].toUpperCase();
+
+// The line under the name: what this account may do here
+function roleText() {
+  if (state.access.act) return "Can load, unload and add models";
+  if (state.access.full) return "Can see everything, not change it";
+  return "No permissions here: you see what visitors see";
+}
+
+function drawAccount() {
+  const proxied = location.port !== "8480";
+  const login = proxied ? state.access.login : null;
+  const account = $("account");
+  $("sign-in").hidden = !proxied || !!login;
+  account.hidden = !login;
+  // Signed in, the theme moves into the account menu (as on the portal)
+  $("theme-toggle").hidden = !!login;
+  if (!login || account.dataset.login === login + roleText()) return;
+  account.dataset.login = login + roleText();
+  const tint = TINTS[[...login].reduce((h, c) => h + c.codePointAt(0), 0) % TINTS.length];
+  account.querySelectorAll(".avatar").forEach((a) => { a.textContent = initial(login); a.dataset.tint = tint; });
+  account.querySelector(".account__name").textContent = login;
+  account.querySelector(".account__name").title = login;
+  account.querySelector(".account__role").textContent = roleText();
+  account.querySelector("summary").title = login;
+}
+
+// The portal signs in, then sends back here: it wants the raw path (/models-monitor/)
+$("sign-in").addEventListener("click", () => { location.href = `/?signin=${location.pathname}`; });
+
+$("sign-out").addEventListener("click", async () => {
+  try {
+    const res = await fetch("/api/auth/logout", { method: "POST" });
+    if (!res.ok) throw new Error(`the portal answered ${res.status}`);
+    location.reload();
+  } catch (e) { toast(`Can't sign out: ${e.message}`, true); }
+});
+
+// The menu closes on a click outside it, and on Escape
+document.addEventListener("click", (e) => { if ($("account").open && !$("account").contains(e.target)) $("account").open = false; });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && $("account").open) {
+    $("account").open = false;
+    $("account").querySelector("summary").focus();
+  }
+});
 
 async function refresh() {
   try {
@@ -116,6 +185,7 @@ function draw() {
   $("unload-all").hidden = !state.access.act;
   $("add-model").hidden = !state.access.act;
   $("rescan").hidden = !state.access.act;
+  drawAccount();
   const swap = l.swap;
   if (!swap.running) {
     $("alert").textContent = "llama-swap is not running: systemctl --user start llama-swap";
@@ -301,7 +371,7 @@ function drawModels() {
         </div>`;
       }
       return `<div class="row" data-tint="${m.kind === "image" ? "sky" : "violet"}">
-        <div class="row__head"><span class="dot" data-state="${dot}" title="${esc(STATE_TEXT[m.state] || m.state)}"></span>
+        <div class="row__head"><span class="dot" data-state="${esc(dot)}" title="${esc(STATE_TEXT[m.state] || m.state)}"></span>
           <button class="row__title" type="button" data-toggle="${esc(key)}" aria-expanded="${open}">
             <b>${esc(m.name)}</b> ${tag(m.kind === "image" ? "image" : "text", m.kind === "image" ? "sky" : "violet")}${isUncensored(m) ? tag("uncensored", "rose") : ""}${m.missing?.length ? tag("file missing", "amber") : ""}
             <small>${esc(m.id)}</small></button>
@@ -600,11 +670,26 @@ $("add-form").addEventListener("submit", async (e) => {
   } catch (err) { toast(err.message, true); }
 });
 
-$("theme-toggle").addEventListener("click", () => {
-  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  document.documentElement.dataset.theme = next;
-  try { localStorage.setItem("theme", next); } catch {}
-});
+// Theme: light, dark, or the system's (nothing saved), as on the portal, which shares the address
+// and so this choice. Visitors get the toggle, signed-in accounts the three choices in the menu.
+const systemDark = matchMedia("(prefers-color-scheme: dark)");
+const savedTheme = () => { try { return localStorage.getItem("theme"); } catch { return null; } };
+function setTheme(choice) {
+  try {
+    if (choice === "system") localStorage.removeItem("theme");
+    else localStorage.setItem("theme", choice);
+  } catch {}
+  applyTheme();
+}
+function applyTheme() {
+  const choice = savedTheme() || "system";
+  document.documentElement.dataset.theme = choice === "system" ? (systemDark.matches ? "dark" : "light") : choice;
+  document.querySelectorAll("[data-theme-choice]").forEach((b) => b.setAttribute("aria-checked", b.dataset.themeChoice === choice));
+}
+$("theme-toggle").addEventListener("click", () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
+document.querySelectorAll("[data-theme-choice]").forEach((b) => b.addEventListener("click", () => setTheme(b.dataset.themeChoice)));
+systemDark.addEventListener("change", applyTheme);
+applyTheme();
 $("pause").addEventListener("click", () => {
   state.paused = !state.paused;
   $("pause").setAttribute("aria-pressed", String(state.paused));

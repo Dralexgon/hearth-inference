@@ -55,12 +55,25 @@ two apps can't fill the VRAM at once.
   `Origin`.
 - **Who can do what.** Straight on `127.0.0.1:8480` (this PC): everything. Through the portal
   (nginx adds `X-Forwarded-Proto`), the portal says who is looking (its `/api/me`, with the
-  `hub_session` cookie; `$MODELS_MONITOR_HUB_ME` to change it): `private` sees everything,
-  `private` + `start` may also load, unload, cancel, add models and rescan. Everyone else (the site
-  made public) gets a read-only page: no buttons, every POST refused, no logs, request contents, downloads, IPs or
-  other apps' units, secrets hidden in command lines, and `~` instead of the home folder. The portal not answering
-  counts as nobody.
+  `hub_session` cookie only, the address's other cookies stay here; `$MODELS_MONITOR_HUB_ME` to
+  change it). The portal not answering counts as signed out.
+  - **Signed out**: nothing. Every `/api/` answer is a 401 and the page goes to the portal's
+    sign-in, which sends back here (the site can be public on the portal: the monitor asks for
+    the account itself).
+  - **Any account** (anyone can make one, without permissions): a read-only page. No buttons,
+    every POST refused, no logs, request contents, downloads or other apps' units, secrets hidden
+    in command lines, `~` instead of the home folder, the desktop's apps as one "Desktop and apps"
+    total, and only known app names in **Who** (never an IP or a raw User-Agent: "another app").
+  - `private`: sees everything; `private` + `start`: may also load, unload, cancel, add models
+    and rescan.
+  - Top right, the portal's round avatar and account menu (what the account may do here, the
+    theme, **Sign out**).
+- **Who looked.** The journal has one line per account and IP every 30 min while it watches the
+  page, every action, and every refused one (`REFUSED …`): `journalctl --user -u hub-models-monitor`.
+  An account you don't know there: remove it in the portal's **Manage accounts**.
 - Model metadata is escaped everywhere (a file's header could hold HTML, and the page shares the
-  portal's address), and links from it are `https://` only.
+  portal's address, so a script injected here could use the portal as me), and links from it are
+  `https://` only. Every answer also carries a Content-Security-Policy that runs only the page's
+  own script files (no inline script: the theme is set by `theme.js`), plus `nosniff`.
 
 Made by Dralexgon.
