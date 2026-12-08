@@ -37,6 +37,16 @@ models:
     cmd: ${llm} -m ${models}/gemma-4-26B-A4B-it-ultra-uncensored-heretic-Q3_K_M.gguf --ctx-size 131072 --parallel 1 --cache-ram 2048 --load-mode none --mmproj ${models}/gemma-4-26B-A4B-it-mmproj-BF16.gguf --no-mmproj-offload
     metadata: {kind: text}
 
+  # Qwen 4 35B A3B (Heretic v2, Unsloth UD-Q3_K_XL: their pick for 16 GB). Needs llama.cpp >= 1.1.1
+  # (module.nix). Split in two: part 1 is the model (19.4 GB), part 2 the engram, the 11.5 GB
+  # per-layer embedding table: kept on the CPU and read from the SSD on demand (-ot, --lazy-mode).
+  # MTP head built in: draft depth 2. Sampling is Qwen's thinking preset; with
+  # enable_thinking false, use temp 0.7, top_p 0.8, presence_penalty 1.5.
+  qwen4-35b:
+    name: Qwen 4 35B A3B
+    cmd: ${llm} -m ${models}/Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-Q3_K_XL-00001-of-00002.gguf --ctx-size 65536 -ot per_layer_token_embd=CPU --lazy-mode on --spec-type draft-mtp --spec-draft-n-max 2 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --mmproj ${models}/Qwen4-35B-A3B-mmproj-BF16.gguf --no-mmproj-offload
+    metadata: {kind: text}
+
   z-image-turbo:
     name: Z-Image Turbo
     cmd: ${sd} ${zimage} --llm ${images}/text_encoders/Qwen3-4B-Q5_K_M.gguf

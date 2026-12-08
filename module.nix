@@ -21,13 +21,30 @@ let
     rocmGpuTargets = [ "gfx1201" ];
   };
 
+  # llama-server on ROCm, built for the RX 9070 XT only, at v1.1.1: Qwen 4 (qwen4exp arch, its chat
+  # template and tool-call parser, ggml-org/llama.cpp#33626) needs it, nixpkgs is still on v1.1.0.
+  # Drop the overrideAttrs once nixpkgs has >= 1.1.1.
+  llama-cpp = (pkgs.llama-cpp.override { rocmSupport = true; rocmGpuTargets = [ "gfx1201" ]; }).overrideAttrs (old: {
+    version = "1.1.1";
+    src = pkgs.fetchFromGitHub {
+      owner = "ggml-org";
+      repo = "llama.cpp";
+      tag = "v1.1.1";
+      hash = "sha256-TbaztJwADE4M3BsdAQ/tz44UuzHWDRU6uWZWInzjgLw=";
+    };
+    npmDepsHash = "sha256-QtlMC9hCg/FG6oy5r5vwZKudJuLi1VoBuWnwHT86uEI=";
+    # Informational only (--version, /props): b12977 is v1.1.1's commit 1579b02
+    cmakeFlags = map (lib.replaceStrings [ "=12359" "=b1b770d" ] [ "=12977" "=1579b02" ]) old.cmakeFlags;
+    preBuild = lib.replaceStrings [ "LLAMA_BUILD_NUMBER=12359" ] [ "LLAMA_BUILD_NUMBER=12977" ] (old.preBuild or "");
+  });
+
   # Macros for config/models.yaml, the model list llama-swap reads live from the checkout (so
   # adding a model needs no rebuild). Nix fills in the store paths; models.yaml lists the models.
   macros = {
     # A chat model (opencode's "llama" provider, Fireside, Nova, Open WebUI). --fit sizes the
     # context and the GPU layers to the free VRAM and keeps 4 GiB of it free: at ~15.4 GB used,
     # Hyprland crashed (amdgpu "Not enough memory for command submission").
-    llm = "${pkgs.llama-cpp-rocm}/bin/llama-server --host 127.0.0.1 --port \${PORT}"
+    llm = "${llama-cpp}/bin/llama-server --host 127.0.0.1 --port \${PORT}"
       + " --fit on --fit-target 4096 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja --no-webui";
     # An image model: one sd-server per model (it preloads the model given on its command line).
     # The flags after the model files are its defaults when a request leaves them out.
@@ -65,7 +82,7 @@ let
 in
 {
   environment.systemPackages = [
-    pkgs.llama-cpp-rocm # llama-server, llama-cli... (GPU through ROCm)
+    llama-cpp # llama-server, llama-cli... (GPU through ROCm)
     pkgs.llama-swap
     stable-diffusion # sd-cli, sd-server
   ];
