@@ -42,9 +42,21 @@ models:
   # per-layer embedding table: kept on the CPU and read from the SSD on demand (-ot, --lazy-mode).
   # MTP head built in: draft depth 2. Sampling is Qwen's thinking preset; with
   # enable_thinking false, use temp 0.7, top_p 0.8, presence_penalty 1.5.
+  # The -ot turns --fit off, so the GPU share is set by hand: --n-cpu-moe 24 keeps the experts of
+  # 24 layers on the CPU (about 14.4 GiB VRAM in use, desktop included; 20 left only 0.3 GiB),
+  # loaded in RAM (--load-mode none) so they don't get evicted. About 37 tok/s generation.
   qwen4-35b:
     name: Qwen 4 35B A3B
-    cmd: ${llm} -m ${models}/Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-Q3_K_XL-00001-of-00002.gguf --ctx-size 65536 -ot per_layer_token_embd=CPU --lazy-mode on --spec-type draft-mtp --spec-draft-n-max 2 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --mmproj ${models}/Qwen4-35B-A3B-mmproj-BF16.gguf --no-mmproj-offload
+    cmd: ${llm} -m ${models}/Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-Q3_K_XL-00001-of-00002.gguf --ctx-size 65536 -ot per_layer_token_embd=CPU --n-cpu-moe 24 --load-mode none --lazy-mode on --spec-type draft-mtp --spec-draft-n-max 2 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --mmproj ${models}/Qwen4-35B-A3B-mmproj-BF16.gguf --no-mmproj-offload
+    metadata: {kind: text}
+
+  # The same Qwen 4 35B A3B, compact: Unsloth's UD-IQ2_XXS of the base model (part 1: 11.9 GB,
+  # about the safe VRAM budget, so almost all of it stays on the GPU) with the Heretic v2 LoRA
+  # (from OS-Software's repo: no Heretic build is this small) to keep it uncensored. Faster than
+  # qwen4-35b, but 2-bit: less smart. Same engram, sampling and eyes as qwen4-35b.
+  qwen4-35b-compact:
+    name: Qwen 4 35B A3B (compact)
+    cmd: ${llm} -m ${models}/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf --lora ${models}/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf --ctx-size 65536 -ot per_layer_token_embd=CPU --lazy-mode on --spec-type draft-mtp --spec-draft-n-max 2 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --mmproj ${models}/Qwen4-35B-A3B-mmproj-BF16.gguf --no-mmproj-offload
     metadata: {kind: text}
 
   z-image-turbo:
