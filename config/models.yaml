@@ -37,6 +37,14 @@ models:
     cmd: ${llm} -m ${models}/gemma-4-26B-A4B-it-ultra-uncensored-heretic-Q3_K_M.gguf --ctx-size 131072 --parallel 1 --cache-ram 2048 --load-mode none --mmproj ${models}/gemma-4-26B-A4B-it-mmproj-BF16.gguf --no-mmproj-offload
     metadata: {kind: text}
 
+  # zerofata's G4-MeroMero: a role-play fine-tune of Gemma 4 26B A4B (anime / character RP data),
+  # mradermacher's imatrix i1-Q3_K_M (the same size as gemma-4-26b's quant), with its own mmproj.
+  # Same flags as gemma-4-26b. The card suggests temp 0.8-1.0, min_p 0.05 (Fireside's defaults).
+  meromero-26b:
+    name: G4 MeroMero 26B A4B (RP)
+    cmd: ${llm} -m ${models}/G4-MeroMero-26B-A4B.i1-Q3_K_M.gguf --ctx-size 131072 --parallel 1 --cache-ram 2048 --load-mode none --mmproj ${models}/G4-MeroMero-26B-A4B.mmproj-f16.gguf --no-mmproj-offload
+    metadata: {kind: text}
+
   # Qwen 4 35B A3B (Heretic v2, Unsloth UD-Q3_K_XL: their pick for 16 GB). Needs llama.cpp >= 1.1.1
   # (module.nix). Split in two: part 1 is the model (19.4 GB), part 2 the engram, the 11.5 GB
   # per-layer embedding table: kept on the CPU and read from the SSD on demand (-ot, --lazy-mode).
