@@ -29,20 +29,25 @@ models:
     cmd: ${llm} -m ${models}/qwen3.5-9b-abliterated-huihui.gguf --ctx-size 65536
     metadata: {kind: text}
 
-  # Fireside's model: 128K context in one slot, eyes (the mmproj, on the CPU), and
+  # Fireside's model: 32K context in one slot, eyes (the mmproj, on the CPU), and
   # --load-mode none: the experts --fit leaves on the CPU are loaded in RAM instead of
   # mmapped, or the kernel evicts them under memory pressure and prompts crawl.
+  # --fit-target 6656: with the shared 4096, llama.cpp left only ~1.6 GiB free (15.4 of 17.1 GB used,
+  # 2.5 GB of it the desktop), the level where Hyprland crashed. 6656 leaves ~4.1 GiB (12.7 GB used).
+  # Measured 2026-12-15 (tok/s, short reply): 128K/4096 55, 128K/6656 42, 64K/6656 42, 32K/6656 48.
+  # A smaller context alone frees nothing: --fit fills the room with experts. Fireside compacts
+  # long scenes (the biggest used ~10K tokens).
   gemma-4-26b:
     name: Gemma 4 26B A4B
-    cmd: ${llm} -m ${models}/gemma-4-26B-A4B-it-ultra-uncensored-heretic-Q3_K_M.gguf --ctx-size 131072 --parallel 1 --cache-ram 2048 --load-mode none --mmproj ${models}/gemma-4-26B-A4B-it-mmproj-BF16.gguf --no-mmproj-offload
+    cmd: ${llm} -m ${models}/gemma-4-26B-A4B-it-ultra-uncensored-heretic-Q3_K_M.gguf --ctx-size 32768 --fit-target 6656 --parallel 1 --cache-ram 2048 --load-mode none --mmproj ${models}/gemma-4-26B-A4B-it-mmproj-BF16.gguf --no-mmproj-offload
     metadata: {kind: text}
 
   # zerofata's G4-MeroMero: a role-play fine-tune of Gemma 4 26B A4B (anime / character RP data),
   # mradermacher's imatrix i1-Q3_K_M (the same size as gemma-4-26b's quant), with its own mmproj.
-  # Same flags as gemma-4-26b. The card suggests temp 0.8-1.0, min_p 0.05 (Fireside's defaults).
+  # Same flags (and VRAM margin) as gemma-4-26b. The card suggests temp 0.8-1.0, min_p 0.05 (Fireside's defaults).
   meromero-26b:
     name: G4 MeroMero 26B A4B (RP)
-    cmd: ${llm} -m ${models}/G4-MeroMero-26B-A4B.i1-Q3_K_M.gguf --ctx-size 131072 --parallel 1 --cache-ram 2048 --load-mode none --mmproj ${models}/G4-MeroMero-26B-A4B.mmproj-f16.gguf --no-mmproj-offload
+    cmd: ${llm} -m ${models}/G4-MeroMero-26B-A4B.i1-Q3_K_M.gguf --ctx-size 32768 --fit-target 6656 --parallel 1 --cache-ram 2048 --load-mode none --mmproj ${models}/G4-MeroMero-26B-A4B.mmproj-f16.gguf --no-mmproj-offload
     metadata: {kind: text}
 
   # Qwen 4 35B A3B (Heretic v2, Unsloth UD-Q3_K_XL: their pick for 16 GB). Needs llama.cpp >= 1.1.1
