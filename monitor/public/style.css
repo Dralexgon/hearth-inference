@@ -12,8 +12,8 @@
   --line: #e2e2ea;
   --fg: #1d1d26;
   --muted: #6c6c7e;
-  --accent: #7c3aed;
-  --accent-hover: #6d28d9;
+  --accent: #1d1d26;       /* neutral: violet stays for text models */
+  --accent-hover: #3a3a48;
   --accent-fg: #ffffff;
 
   /* Who holds the VRAM: text models violet, image models sky, servers outside llama-swap amber,
@@ -44,8 +44,8 @@
   --line: #383844;
   --fg: #e7e7f0;
   --muted: #9b9bb0;
-  --accent: #a78bfa;
-  --accent-hover: #c4b5fd;
+  --accent: #e7e7f0;
+  --accent-hover: #ffffff;
   --accent-fg: #17171c;
 
   --rose-fg: #fda4af;
@@ -68,7 +68,7 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 button, input, select { font: inherit; color: inherit; }
-a { color: var(--accent); }
+a { color: var(--accent); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 35%, transparent); text-underline-offset: 2px; }
 code, pre, .mono { font-family: var(--mono); font-size: 0.82em; }
 h2 { margin: 0; font-size: 1.05rem; font-weight: 700; letter-spacing: -0.01em; }
 .muted { color: var(--muted); }
@@ -176,7 +176,7 @@ header {
 .seg[data-role="text"]    { --c: var(--violet); --c-fg: var(--violet-fg); }
 .seg[data-role="image"]   { --c: var(--sky); --c-fg: var(--sky-fg); }
 .seg[data-role="outside"] { --c: var(--amber); --c-fg: var(--amber-fg); }
-.seg[data-role="desktop"] { --c: var(--teal); --c-fg: var(--teal-fg); }
+.seg[data-role="desktop"] { --c: var(--slate); --c-fg: var(--slate-fg); }
 .seg[data-role="driver"]  {
   --c: transparent; color: var(--muted); box-shadow: none;
   background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--slate) 35%, transparent) 0 6px, transparent 6px 12px);
@@ -214,7 +214,7 @@ header {
 .legend [data-role="text"] { --c: var(--violet); }
 .legend [data-role="image"] { --c: var(--sky); }
 .legend [data-role="outside"] { --c: var(--amber); }
-.legend [data-role="desktop"] { --c: var(--teal); }
+.legend [data-role="desktop"] { --c: var(--slate); }
 .legend [data-role="driver"] i { background: repeating-linear-gradient(135deg, var(--slate) 0 2px, transparent 2px 4px); }
 .legend [data-role="danger"] i { width: 0; height: 12px; border-radius: 0; background: none; border-left: 2px dashed var(--rose); }
 
@@ -238,8 +238,8 @@ header {
 .vital__value { font-size: 1.15rem; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .vital__value small { font-size: 0.75rem; font-weight: 500; color: var(--muted); margin-left: 3px; }
 .spark { width: 88px; height: 26px; overflow: visible; }
-.spark polyline { fill: none; stroke: var(--sc, var(--slate)); stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
-.spark polygon { fill: color-mix(in srgb, var(--sc, var(--slate)) 16%, transparent); }
+.spark polyline { fill: none; stroke: var(--sc, var(--slate)); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.spark polygon { fill: color-mix(in srgb, var(--sc, var(--slate)) 30%, transparent); }
 .vital[data-tone="violet"] { --sc: var(--violet); }
 .vital[data-tone="rose"] { --sc: var(--rose); }
 .vital[data-tone="amber"] { --sc: var(--amber); }
@@ -335,6 +335,8 @@ button.row__title { cursor: pointer; }
 .tag[data-tone="amber"] { --c: var(--amber); --c-fg: var(--amber-fg); }
 .tag[data-tone="emerald"] { --c: var(--emerald); --c-fg: var(--emerald-fg); }
 .tag[data-tone="rose"] { --c: var(--rose); --c-fg: var(--rose-fg); }
+/* A plain fact, not a state: outlined grey (rose is kept for danger) */
+.tag[data-tone="outline"] { background: transparent; color: var(--muted); box-shadow: inset 0 0 0 1px var(--line); }
 
 /* Tables (GPU processes) */
 .table-wrap { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow-x: auto; }

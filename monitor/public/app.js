@@ -478,7 +478,7 @@ function drawModels() {
         return `<div class="row row--model${live ? " row--live" : ""}">
           <span class="dot" data-state="${esc(modelDot(m))}" title="${esc(STATE_TEXT[m.state] || m.state)}"></span>
           <button class="row__title" type="button" data-open="model" data-id="${esc(m.id)}">
-            <b>${esc(m.name)}</b> ${isUncensored(m) ? tag("uncensored", "rose") : ""}${m.missing?.length ? tag("file missing", "amber") : ""}
+            <b>${esc(m.name)}</b> ${isUncensored(m) ? tag("uncensored", "outline") : ""}${m.missing?.length ? tag("file missing", "amber") : ""}
             <small>${esc(m.id)}</small></button>
           ${fit(m)}${side}</div>`;
       }).join("")}</div></div>`).join("");
@@ -492,7 +492,7 @@ function modelDrawer(m) {
     : `<button class="btn btn-danger" data-unload="${esc(m.id)}">Unload</button>`;
   return {
     title: m.name,
-    sub: `${tag(m.kind === "image" ? "image model" : "text model", kindTone(m.kind))}${tag(m.in_use ? "answering" : STATE_TEXT[m.state] || m.state, m.state === "stopped" ? "" : "emerald")}${isUncensored(m) ? tag("uncensored", "rose") : ""}<code>${esc(m.id)}</code>`,
+    sub: `${tag(m.kind === "image" ? "image model" : "text model", kindTone(m.kind))}${tag(m.in_use ? "answering" : STATE_TEXT[m.state] || m.state, m.state === "stopped" ? "" : "emerald")}${isUncensored(m) ? tag("uncensored", "outline") : ""}<code>${esc(m.id)}</code>`,
     body: `${btn ? `<div class="drawer__actions">${btn}</div>` : ""}
       ${facts([
         ["Loaded", m.ready_since && esc(ago(m.ready_since))],
@@ -609,7 +609,7 @@ function fileTags(f) {
   const tags = [tag(KIND_LABEL[f.kind] || f.kind, f.kind === "lora" ? "amber" : "")];
   if (f.family) tags.push(tag(f.family, "sky"));
   if (f.quant) tags.push(tag(f.quant));
-  if (UNCENSORED.test(f.file)) tags.push(tag("uncensored", "rose"));
+  if (UNCENSORED.test(f.file)) tags.push(tag("uncensored", "outline"));
   if (f.broken) tags.push(tag("unreadable", "rose"));
   return tags.join("");
 }
