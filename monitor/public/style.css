@@ -189,6 +189,28 @@ header {
   .seg.loading::after { animation: sweep 1.4s linear infinite; }
 }
 @keyframes sweep { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+/* Generating: tokens stream along the bottom edge (two dash rhythms so it doesn't look mechanical,
+   faded in and out at the ends), and the block breathes a soft inner glow */
+.seg.generating::before {
+  content: ""; position: absolute; inset: 0; pointer-events: none; border-radius: inherit;
+  box-shadow: inset 0 0 18px color-mix(in srgb, var(--c) 45%, transparent);
+  opacity: 0.6;
+}
+.seg.generating::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: 6px; height: 3px; pointer-events: none;
+  background:
+    repeating-linear-gradient(90deg, color-mix(in srgb, var(--c) 85%, transparent) 0 5px, transparent 5px 14px),
+    repeating-linear-gradient(90deg, transparent 0 9px, color-mix(in srgb, var(--c-fg) 55%, transparent) 9px 12px, transparent 12px 20px);
+  -webkit-mask: linear-gradient(90deg, transparent, #000 12%, #000 80%, transparent);
+  mask: linear-gradient(90deg, transparent, #000 12%, #000 80%, transparent);
+  border-radius: 2px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .seg.generating::before { animation: glow 1.8s ease-in-out infinite; }
+  .seg.generating::after { animation: stream 1.4s linear infinite; }
+}
+@keyframes glow { 50% { opacity: 1; } }
+@keyframes stream { from { background-position: 0 0, 0 0; } to { background-position: 140px 0, 140px 0; } }
 
 /* Past the danger line: faint rose hatching over the free space */
 .danger-zone {

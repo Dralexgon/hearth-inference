@@ -276,7 +276,9 @@ function holders() {
     if (m.state === "stopped") continue;
     const vram = m.process?.vram || 0;
     accounted += vram;
-    segs.push({ role: m.kind === "image" ? "image" : "text", name: m.name, vram, loading: m.state === "starting" });
+    // Generating: a request past the queue (reading the prompt or streaming tokens) on a loaded model
+    const generating = m.state === "ready" && l.swap.inflight.some((r) => r.model === m.id && r.phase !== "waiting");
+    segs.push({ role: m.kind === "image" ? "image" : "text", name: m.name, vram, loading: m.state === "starting", generating });
   }
   for (const p of l.outside) {
     if (!p.vram) continue;
@@ -343,14 +345,14 @@ function drawMeter() {
   const g = l.gpus[0];
   if (!g) { $("meter").innerHTML = ""; return; }
   const segs = holders();
-  const sig = [segs.map((s) => [s.role, s.name, Math.round(s.vram / 2 ** 24), s.loading]), Math.round(g.vram_used / 2 ** 24)];
+  const sig = [segs.map((s) => [s.role, s.name, Math.round(s.vram / 2 ** 24), s.loading, s.generating]), Math.round(g.vram_used / 2 ** 24)];
   once("meter", sig, () => {
     const total = g.vram_total;
     const pct = (n) => Math.min(100, (n / total) * 100);
     const bar = segs.map((s) => {
       const p = pct(s.vram);
       const label = p > 9 ? `<b>${esc(s.name)}</b><small>${gib(s.vram)} GiB</small>` : "";
-      return `<div class="seg${s.loading ? " loading" : ""}" data-role="${s.role}" style="flex:0 0 ${p.toFixed(2)}%" title="${esc(`${s.name}: ${bytes(s.vram)}${s.title ? `\n${s.title}` : ""}`)}">${label}</div>`;
+      return `<div class="seg${s.loading ? " loading" : s.generating ? " generating" : ""}" data-role="${s.role}" style="flex:0 0 ${p.toFixed(2)}%" title="${esc(`${s.name}: ${bytes(s.vram)}${s.title ? `\n${s.title}` : ""}`)}">${label}</div>`;
     }).join("");
     const danger = pct(DANGER);
     const ticks = [];
