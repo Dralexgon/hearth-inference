@@ -637,6 +637,7 @@ header .account__role { margin: 0; font-size: 0.75rem; color: var(--muted); }
   border-radius: 8px;
   cursor: pointer;
 }
+a.account__item { color: inherit; text-decoration: none; }
 .account__item:hover,
 .account__item:focus-visible { background: var(--raised); outline: none; }
 .account__sep { height: 1px; margin: 6px 0; background: var(--line); }

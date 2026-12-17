@@ -142,6 +142,7 @@ function drawAccount() {
 
 // The portal signs in, then sends back here: it wants the raw path (/models-monitor/)
 $("sign-in").addEventListener("click", () => { location.href = `/?signin=${location.pathname}`; });
+$("open-settings").href = `/account.html?${new URLSearchParams({ return: location.pathname })}`;
 
 $("sign-out").addEventListener("click", async () => {
   try {
