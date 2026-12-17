@@ -536,10 +536,43 @@ footer { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wr
   border: 1px solid var(--line);
   border-radius: 12px;
   box-shadow: var(--shadow-lg);
-  transform-origin: top right;
-  animation: menu-in 0.18s var(--ease-smooth);
 }
-@keyframes menu-in { from { opacity: 0; transform: scale(0.96) translateY(-4px); } }
+
+/* Animated like the portal's (account-motion.js): the menu grows out of the picture, which slides into its
+   header, and a cross takes its place; the button stays above the menu so a click on the cross closes it. */
+.account__button { position: relative; z-index: 51; }
+.account[open] .account__button .avatar { visibility: hidden; }
+.menu-close {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.12s, background 0.15s;
+}
+.menu-close i {
+  grid-area: 1 / 1;
+  width: 16px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--muted);
+  scale: 0.2;
+  transition: rotate 0.12s, scale 0.12s, background 0.15s;
+}
+.account.is-open .menu-close { opacity: 1; transition-delay: 0.18s, 0s; }
+.account.is-open .menu-close i {
+  scale: 1;
+  transition: rotate 0.4s 0.18s var(--ease-spring), scale 0.3s 0.18s var(--ease-spring), background 0.15s;
+}
+.account.is-open .menu-close i:first-child { rotate: 135deg; }
+.account.is-open .menu-close i:last-child { rotate: 45deg; }
+.account.is-open .account__button:hover .menu-close { background: var(--raised); }
+.account.is-open .account__button:hover .menu-close i { background: var(--fg); }
+
+/* Theme switch: the new theme spreads in a circle from the clicked button (account-motion.js) */
+::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
 
 .account__head {
   display: flex;

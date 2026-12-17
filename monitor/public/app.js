@@ -151,14 +151,8 @@ $("sign-out").addEventListener("click", async () => {
   } catch (e) { toast(`Can't sign out: ${e.message}`, true); }
 });
 
-// The menu closes on a click outside it, and on Escape
-document.addEventListener("click", (e) => { if ($("account").open && !$("account").contains(e.target)) $("account").open = false; });
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && $("account").open) {
-    $("account").open = false;
-    $("account").querySelector("summary").focus();
-  }
-});
+// The menu is animated like the portal's (account-motion.js); closes on a click outside it, and on Escape
+accountMotion($("account"));
 
 // ---------- Refresh ----------
 
@@ -871,20 +865,23 @@ $("add-form").addEventListener("submit", async (e) => {
 // and so this choice. Visitors get the toggle, signed-in accounts the three choices in the menu.
 const systemDark = matchMedia("(prefers-color-scheme: dark)");
 const savedTheme = () => { try { return localStorage.getItem("theme"); } catch { return null; } };
-function setTheme(choice) {
+// From a click: the new theme spreads from the clicked button (account-motion.js)
+function setTheme(choice, button) {
   try {
     if (choice === "system") localStorage.removeItem("theme");
     else localStorage.setItem("theme", choice);
   } catch {}
-  applyTheme();
+  const next = choice === "system" ? (systemDark.matches ? "dark" : "light") : choice;
+  if (next === document.documentElement.dataset.theme) return applyTheme();
+  revealTheme(button, applyTheme);
 }
 function applyTheme() {
   const choice = savedTheme() || "system";
   document.documentElement.dataset.theme = choice === "system" ? (systemDark.matches ? "dark" : "light") : choice;
   document.querySelectorAll("[data-theme-choice]").forEach((b) => b.setAttribute("aria-checked", b.dataset.themeChoice === choice));
 }
-$("theme-toggle").addEventListener("click", () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
-document.querySelectorAll("[data-theme-choice]").forEach((b) => b.addEventListener("click", () => setTheme(b.dataset.themeChoice)));
+$("theme-toggle").addEventListener("click", () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", $("theme-toggle")));
+document.querySelectorAll("[data-theme-choice]").forEach((b) => b.addEventListener("click", () => setTheme(b.dataset.themeChoice, b)));
 systemDark.addEventListener("change", applyTheme);
 applyTheme();
 $("pause").addEventListener("click", () => {
